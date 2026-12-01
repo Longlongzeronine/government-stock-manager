@@ -15,7 +15,11 @@ import { toast } from "sonner";
 import { RoleGate } from "@/components/common/RoleGate";
 import { SummaryActions } from "@/components/common/SummaryActions";
 import { exportCSV } from "@/lib/export";
-import { listRisForms, updateRisFormStatus } from "@/lib/data.functions";
+import {
+  listCategories,
+  listRisForms,
+  updateRisFormStatus,
+} from "@/lib/data.functions";
 
 export const Route = createFileRoute("/_app/approval")({
   head: () => ({ meta: [{ title: "Approvals - Supplify" }] }),
@@ -28,6 +32,7 @@ type SortField = "total" | "submittedAt" | "priority";
 
 type RequestRow = {
   id: string;
+  propertyFlow: string;
   risNo: string;
   item: string;
   category: string;
@@ -46,6 +51,7 @@ type RequestRow = {
 
 type RisApprovalRow = {
   id: string;
+  property_flow: string | null;
   ris_no: string;
   office: string | null;
   requested_by: string | null;
@@ -308,11 +314,21 @@ function ApprovalPage() {
   const {
     data: risForms = [],
     isLoading,
+    isFetching,
     error,
+    refetch,
   } = useQuery({
     queryKey: ["risForms", "approval"],
     queryFn: () => listRisForms({ data: {} }),
-    refetchInterval: 5000,
+    staleTime: 300_000,   // 5 min — keep data fresh, avoid constant refetches
+    refetchOnWindowFocus: false, // only refetch on explicit user action
+  });
+
+  const { data: cats = [] as any[] } = useQuery({
+    queryKey: ["categories"],
+    queryFn: () => listCategories(),
+    staleTime: 5 * 60_000,
+    refetchOnWindowFocus: false,
   });
 
   const requests = useMemo<RequestRow[]>(
@@ -322,6 +338,7 @@ function ApprovalPage() {
         const unitCost = Number(row.acquisition_cost || 0);
         return {
           id: row.id,
+          propertyFlow: row.property_flow || "supplies",
           risNo: row.ris_no,
           item: row.item_name || "Unknown item",
           category: row.category_name || "Uncategorized",
@@ -341,14 +358,16 @@ function ApprovalPage() {
     [risForms],
   );
 
-  const categories = useMemo(
+  const categories: string[] = useMemo(
     () => [
       "all",
       ...Array.from(
-        new Set(requests.map((request) => request.category)),
+        new Set(
+          (cats as any[]).map((cat: any) => String(cat.name || "")).filter(Boolean),
+        ),
       ).sort(),
     ],
-    [requests],
+    [cats],
   );
   const filtered = useMemo(
     () =>
@@ -413,10 +432,13 @@ function ApprovalPage() {
   ) {
     try {
       await updateRisFormStatus({
-        data: { id: request.id, status, review_note: note },
+        data: { id: request.id, status, review_note: note, property_flow: request.propertyFlow },
       });
       await queryClient.invalidateQueries({
         queryKey: ["risForms", "approval"],
+      });
+      await queryClient.invalidateQueries({
+        queryKey: ["risForms", "history"],
       });
       setSelected(null);
       toast.success(
@@ -450,7 +472,7 @@ function ApprovalPage() {
 
   return (
     <RoleGate
-      allow={["admin", "staff"]}
+      allow={["admin", "supply_officer", "inspection_officer"]}
       fallback={
         <div className="p-8 text-sm text-muted-foreground">
           You do not have permission to view approvals.
@@ -566,19 +588,23 @@ function ApprovalPage() {
               ))}
             </select>
           </div>
-          {error && (
-            <div className="p-4 text-sm text-destructive">
-              Could not load approval requests. Check the database schema and
-              connection.
-            </div>
-          )}
           {isLoading ? (
             <div className="min-h-[116px] grid place-items-center p-8 text-center text-sm text-muted-foreground">
               Loading requests...
             </div>
+          ) : error ? (
+            <div className="flex min-h-[116px] flex-col items-center justify-center gap-3 p-8 text-center text-sm text-destructive">
+              <span>Could not load approval requests.</span>
+              {error instanceof Error && <span className="max-w-2xl break-words text-xs">{error.message}</span>}
+              <button type="button" onClick={() => void refetch()} disabled={isFetching} className="rounded-md border border-border px-3 py-1.5 text-foreground hover:bg-muted disabled:opacity-50">
+                {isFetching ? "Retrying..." : "Try again"}
+              </button>
+            </div>
           ) : filtered.length === 0 ? (
             <div className="p-12 text-center text-sm text-muted-foreground">
-              No requests match the current filters.
+              {requests.length === 0
+                ? "There are no records as of now."
+                : "No requests match the current filters."}
             </div>
           ) : (
             <div className="overflow-x-auto">

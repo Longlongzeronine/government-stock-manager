@@ -252,6 +252,41 @@ export async function ensureSchema() {
       created_at TIMESTAMPTZ NOT NULL DEFAULT now()
     );
 
+    CREATE TABLE IF NOT EXISTS accountability_events (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      item_id UUID NOT NULL REFERENCES items(id),
+      quantity NUMERIC(14,2) DEFAULT NULL,
+      event_type TEXT NOT NULL CHECK (event_type IN ('lost', 'damaged', 'returned', 'disposed', 'transferred')),
+      reference_no TEXT DEFAULT NULL,
+      reported_by TEXT DEFAULT NULL,
+      from_custodian TEXT DEFAULT NULL,
+      to_custodian TEXT DEFAULT NULL,
+      notes TEXT DEFAULT NULL,
+      created_by TEXT DEFAULT NULL,
+      created_by_name TEXT DEFAULT NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    );
+
+    CREATE TABLE IF NOT EXISTS ppe_documents (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      document_type TEXT NOT NULL CHECK (document_type IN ('ppe-ledger','par','ptr','rpcppe','iirup','rlsddp','rrpe','splc','itr','rpcsp')),
+      document_no TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft','approved','cancelled')),
+      form_data JSONB NOT NULL DEFAULT '{}'::jsonb,
+      created_by TEXT DEFAULT NULL,
+      created_by_name TEXT DEFAULT NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+      UNIQUE (document_type, document_no)
+    );
+    ALTER TABLE ppe_documents DROP CONSTRAINT IF EXISTS ppe_documents_document_type_check;
+    ALTER TABLE ppe_documents ADD CONSTRAINT ppe_documents_document_type_check
+      CHECK (document_type IN ('ppe-ledger','par','ptr','rpcppe','iirup','rlsddp','rrpe','splc','itr','rpcsp'));
+    ALTER TABLE items ADD COLUMN IF NOT EXISTS issued_quantity NUMERIC(14,2) NOT NULL DEFAULT 0;
+    ALTER TABLE items ADD COLUMN IF NOT EXISTS returned_quantity NUMERIC(14,2) NOT NULL DEFAULT 0;
+    ALTER TABLE items ADD COLUMN IF NOT EXISTS last_ics_id UUID;
+    ALTER TABLE accountability_events ADD COLUMN IF NOT EXISTS quantity NUMERIC(14,2) DEFAULT NULL;
+
     CREATE TABLE IF NOT EXISTS iar_forms (
       id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
       iar_no TEXT NOT NULL UNIQUE,
@@ -321,7 +356,15 @@ export async function ensureSchema() {
     ALTER TABLE ris_forms
       ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'pending',
       ADD COLUMN IF NOT EXISTS priority TEXT NOT NULL DEFAULT 'normal',
-      ADD COLUMN IF NOT EXISTS review_notes TEXT DEFAULT NULL;
+      ADD COLUMN IF NOT EXISTS review_notes TEXT DEFAULT NULL,
+      ADD COLUMN IF NOT EXISTS property_flow TEXT DEFAULT NULL;
+
+    ALTER TABLE ris_forms
+      DROP CONSTRAINT IF EXISTS ris_forms_property_flow_check;
+
+    ALTER TABLE ris_forms
+      ADD CONSTRAINT ris_forms_property_flow_check
+      CHECK (property_flow IN ('supplies', 'semi-expendable', 'ppe'));
 
     ALTER TABLE ris_forms
       DROP COLUMN IF EXISTS needed_by;
@@ -343,10 +386,33 @@ export async function ensureSchema() {
       ris_id UUID NOT NULL REFERENCES ris_forms(id) ON DELETE CASCADE,
       item_id UUID NOT NULL REFERENCES items(id),
       quantity NUMERIC(12,2) NOT NULL,
+      unit_cost NUMERIC(14,2) NOT NULL DEFAULT 0,
       remarks TEXT DEFAULT NULL,
       transaction_id UUID DEFAULT NULL,
       created_at TIMESTAMPTZ NOT NULL DEFAULT now()
     );
+
+    ALTER TABLE ris_items
+      ADD COLUMN IF NOT EXISTS unit_cost NUMERIC(14,2) NOT NULL DEFAULT 0;
+
+    UPDATE ris_forms r
+    SET property_flow = 'semi-expendable'
+    WHERE (r.property_flow IS NULL OR r.property_flow = 'supplies')
+      AND EXISTS (
+      SELECT 1
+      FROM ris_items ri
+      JOIN items i ON i.id = ri.item_id
+      WHERE ri.ris_id = r.id
+        AND i.inventory_classification = 'semi_expendable_property'
+    );
+
+    UPDATE ris_forms
+    SET property_flow = 'supplies'
+    WHERE property_flow IS NULL;
+
+    ALTER TABLE ris_forms
+      ALTER COLUMN property_flow SET DEFAULT 'supplies',
+      ALTER COLUMN property_flow SET NOT NULL;
 
     CREATE TABLE IF NOT EXISTS form_number_counters (
       form_prefix TEXT NOT NULL,
@@ -423,9 +489,66 @@ export async function ensureSchema() {
     EXCEPTION WHEN unique_violation THEN NULL; END $$;
     CREATE INDEX IF NOT EXISTS idx_transactions_item_id ON transactions(item_id);
     CREATE INDEX IF NOT EXISTS idx_transactions_created_at ON transactions(created_at);
+    CREATE INDEX IF NOT EXISTS idx_ris_forms_created_by_created_at ON ris_forms(created_by, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_ris_items_ris_id ON ris_items(ris_id);
     CREATE INDEX IF NOT EXISTS idx_audit_logs_created_at ON audit_logs(created_at);
   `;
 
   await s.unsafe(migration);
   return true;
+}
+
+let auditLogSchemaReady: Promise<void> | null = null;
+
+export async function ensureAuditLogSchema() {
+  auditLogSchemaReady ??= (async () => {
+    const s = getSql();
+    const [legacySchema] = await s`
+      SELECT EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema = current_schema() AND table_name = 'audit_logs' AND column_name = 'entity_type'
+      ) AS found
+    `;
+    await s.unsafe(`
+      ALTER TABLE audit_logs
+        ADD COLUMN IF NOT EXISTS actor_id TEXT DEFAULT NULL,
+        ADD COLUMN IF NOT EXISTS actor_email TEXT DEFAULT NULL,
+        ADD COLUMN IF NOT EXISTS table_name TEXT DEFAULT NULL,
+        ADD COLUMN IF NOT EXISTS row_id TEXT DEFAULT NULL,
+        ADD COLUMN IF NOT EXISTS payload JSONB DEFAULT NULL;
+
+      DO $$
+      BEGIN
+        IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'audit_logs' AND column_name = 'user_id') THEN
+          EXECUTE 'UPDATE audit_logs SET actor_id = COALESCE(actor_id, user_id::text)';
+          EXECUTE 'ALTER TABLE audit_logs ALTER COLUMN user_id DROP NOT NULL';
+        END IF;
+        IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'audit_logs' AND column_name = 'entity_type') THEN
+          EXECUTE 'UPDATE audit_logs SET table_name = COALESCE(table_name, entity_type)';
+          EXECUTE 'ALTER TABLE audit_logs ALTER COLUMN entity_type DROP NOT NULL';
+        END IF;
+        IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'audit_logs' AND column_name = 'entity_id') THEN
+          EXECUTE 'UPDATE audit_logs SET row_id = COALESCE(row_id, entity_id)';
+          EXECUTE 'ALTER TABLE audit_logs ALTER COLUMN entity_id DROP NOT NULL';
+        END IF;
+        IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'audit_logs' AND column_name = 'details') THEN
+          EXECUTE 'UPDATE audit_logs SET payload = COALESCE(payload, details), actor_email = COALESCE(actor_email, details->>''actor_email'')';
+          EXECUTE 'ALTER TABLE audit_logs ALTER COLUMN details DROP NOT NULL';
+        END IF;
+      END $$;
+    `);
+    if (legacySchema?.found) {
+      const [existingMarker] = await s`SELECT id FROM audit_logs WHERE action = 'audit_log_schema_repaired' LIMIT 1`;
+      if (!existingMarker) {
+        await s`INSERT INTO audit_logs ${s({
+          actor_id: "system",
+          actor_email: "system",
+          action: "audit_log_schema_repaired",
+          table_name: "audit_logs",
+          payload: { legacy_columns_mapped: true },
+        })}`;
+      }
+    }
+  })();
+  await auditLogSchemaReady;
 }

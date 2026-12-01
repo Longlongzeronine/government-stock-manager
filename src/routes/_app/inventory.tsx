@@ -7,11 +7,12 @@ import { useAuth } from "@/contexts/AuthContext";
 import { StatusBadge } from "@/components/common/StatusBadge";
 import { ItemDialog } from "@/components/inventory/ItemDialog";
 import { MobileCard, MobileCardRow } from "@/components/common/MobileCard";
-import { ChevronDown, Plus, ScanLine, Search, Pencil, Trash2, Download, FileText, FileSpreadsheet, Clipboard, Printer, Loader2, LayoutGrid, Check, Upload } from "lucide-react";
+import { ChevronDown, Plus, ScanLine, Search, Pencil, Trash2, Download, FileText, FileSpreadsheet, Clipboard, Printer, Loader2, LayoutGrid, Check, Upload, ClipboardList, FileCheck2 } from "lucide-react";
 import { toast } from "sonner";
 import { exportCSV, exportPDF, exportXLSX, exportAppCseXlsx, exportAppCsePdf } from "@/lib/export";
 import { detectAppCseLayout, parseAppCseRows, validateAppCseLayout, MONTH_LABELS, MONTH_QUANTITY_COLUMNS } from "@/lib/appcse-sheet";
 import { classifyInventoryItem } from "@/lib/item-classification";
+import { displayItemName } from "@/lib/item-display";
 import { format } from "date-fns";
 import { useIsMobile } from "@/hooks/use-mobile";
 import QRCode from "qrcode";
@@ -43,6 +44,12 @@ function Inventory() {
   const [editing, setEditing] = useState<any | null>(null);
   const [open, setOpen] = useState(false);
   const [scannerOpen, setScannerOpen] = useState(false);
+
+  useEffect(() => {
+    // Inventory should open at its page heading, not at a previously restored
+    // scroll offset that hides the title and form toolbar.
+    window.scrollTo({ top: 0, left: 0 });
+  }, []);
 
   useEffect(() => {
     if (!searchParams.add || !isAdmin) return;
@@ -116,6 +123,22 @@ function Inventory() {
     }
   }
 
+  /** Store a pending form item in sessionStorage and navigate to the Forms Flow. */
+  function createFormForItem(formType: "ris" | "iar", item?: any) {
+    if (item) {
+      try {
+        sessionStorage.setItem(
+          "app-cse-pending-form-item",
+          JSON.stringify({ formType, itemId: item.id, itemName: item.name, timestamp: Date.now() }),
+        );
+      } catch {}
+    }
+    navigate({ to: "/forms" });
+    if (item) {
+      toast.success("Opened Forms Flow for \"" + displayItemName(item.name) + "\" — add it to a new " + formType.toUpperCase() + " line.");
+    }
+  }
+
   function exportRows() {
     return filtered.map((i: any) => ({
       StockNo: i.stock_number ?? "",
@@ -154,13 +177,29 @@ function Inventory() {
           onCategoryCreated={() => qc.invalidateQueries({ queryKey: ["categories"] })}
         />
       )}
-      {false && <div>
+      <div>
       <PageHeader
         title="Inventory"
         subtitle={`${items.length} items on record`}
         actions={
           <>
             <ExportMenu rows={exportRows()} title="Inventory Report" />
+            <div className="flex items-center gap-2">
+              <button
+                onClick={() => createFormForItem("ris")}
+                className="inline-flex items-center gap-2 rounded-md border border-input bg-card px-3 py-2 text-sm font-medium hover:bg-accent"
+                title="Create Requisition and Issue Slip (RIS)"
+              >
+                <ClipboardList className="h-4 w-4" /> New Requisition
+              </button>
+              <button
+                onClick={() => createFormForItem("iar")}
+                className="inline-flex items-center gap-2 rounded-md border border-input bg-card px-3 py-2 text-sm font-medium hover:bg-accent"
+                title="Create Inspection and Acceptance Report (IAR)"
+              >
+                <FileCheck2 className="h-4 w-4" /> New Receipt
+              </button>
+            </div>
             {isAdmin && (
               <button
                 onClick={() => {
@@ -296,7 +335,7 @@ function Inventory() {
                 {paged.map((i: any) => (
                   <tr key={i.id} className="border-t border-border hover:bg-muted/30">
                     <Td>
-                      <div className="font-medium">{i.name}</div>
+                      <div className="font-medium">{displayItemName(i.name)}</div>
                       {i.description && <div className="text-xs text-muted-foreground line-clamp-1">{i.description}</div>}
                     </Td>
                     <Td>{i.category?.name ?? "—"}</Td>
@@ -319,6 +358,12 @@ function Inventory() {
                         <div className="inline-flex gap-1">
                           <button onClick={() => { setEditing(i); setOpen(true); }} className="p-1.5 rounded hover:bg-accent" title="Edit">
                             <Pencil className="h-3.5 w-3.5" />
+                          </button>
+                          <button onClick={() => createFormForItem("ris", i)} className="p-1.5 rounded hover:bg-blue-50 text-blue-700 border border-blue-200" title="Issue via RIS">
+                            <ClipboardList className="h-3.5 w-3.5" />
+                          </button>
+                          <button onClick={() => createFormForItem("iar", i)} className="p-1.5 rounded hover:bg-green-50 text-green-700 border border-green-200" title="Receive via IAR">
+                            <FileCheck2 className="h-3.5 w-3.5" />
                           </button>
                           <button onClick={() => onDelete(i.id)} className="p-1.5 rounded hover:bg-destructive/10 text-destructive" title="Delete">
                             <Trash2 className="h-3.5 w-3.5" />
@@ -343,38 +388,66 @@ function Inventory() {
         {/* Mobile Card View */}
         {isMobileView && (
           <div className="space-y-3">
-            {paged.map((i: any) => (
-              <MobileCard key={i.id}>
-                <div className="flex items-start justify-between gap-2">
-                  <div className="flex-1 min-w-0">
-                    <div className="font-medium text-base">{i.name}</div>
-                    {i.description && <div className="text-xs text-muted-foreground mt-1 line-clamp-2">{i.description}</div>}
+            {paged.map((i: any, index: number) => {
+              const qrValue = i.qr_code_value || i.barcode_value || i.id;
+              return (
+                <div key={i.id} className="bg-card border border-border rounded-lg shadow-sm p-4 sm:p-5 overflow-hidden">
+                  <div className="flex items-start justify-between mb-3">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <div className="shrink-0 flex h-6 w-6 items-center justify-center rounded-full bg-muted text-xs font-medium text-muted-foreground">
+                        {index + 1}
+                      </div>
+                      <div className="min-w-0 flex-1">
+                        <div className="text-xs text-muted-foreground uppercase tracking-wider">Stock No.</div>
+                        <div className="text-sm font-medium text-foreground truncate">{i.stock_number || "\u2014"}</div>
+                      </div>
+                    </div>
+                    <div className="shrink-0">
+                      <img
+                        src={"https://api.qrserver.com/v1/create-qr-code/?size=120x120&format=svg&data=" + encodeURIComponent(qrValue)}
+                        alt={"QR code for " + i.name}
+                        className="w-24 h-24 rounded bg-white border border-border"
+                        loading="lazy"
+                      />
+                    </div>
                   </div>
-                  <StatusBadge quantity={i.quantity} reorder={i.reorder_level} />
-                </div>
-                <div className="border-t border-border pt-2 space-y-2">
-                  <MobileCardRow label="Category" value={i.category?.name ?? "—"} />
-                  <MobileCardRow label="Supplier" value={i.supplier?.name ?? "—"} />
-                  <MobileCardRow label="Type" value={<TypeBadge itemType={i.item_type} />} />
-                  <MobileCardRow label="Classification" value={<ClassificationBadge item={i} />} />
-                  <MobileCardRow label="Acquisition Cost" value={money(Number(i.acquisition_cost || 0))} />
-                  <div className="grid grid-cols-2 gap-2">
-                    <MobileCardRow label="Qty" value={`${i.quantity} ${i.unit}`} />
-                    <MobileCardRow label="Reorder" value={i.reorder_level} align="right" />
+                  <div className="mb-1">
+                    <div className="text-base font-semibold uppercase tracking-tight text-foreground">{displayItemName(i.name)}</div>
                   </div>
-                </div>
-                {isAdmin && (
+                  {i.description && (
+                    <div className="text-xs text-muted-foreground mb-4 line-clamp-1">{i.description}</div>
+                  )}
+                  <div className="grid grid-cols-2 gap-4 mb-4 border-t border-border pt-4">
+                    <div>
+                      <div className="text-xs uppercase tracking-wider text-muted-foreground">Unit</div>
+                      <div className="text-sm font-medium text-foreground">{i.unit}</div>
+                    </div>
+                    <div>
+                      <div className="text-xs uppercase tracking-wider text-muted-foreground">Total Qty</div>
+                      <div className="text-sm font-medium text-foreground">{i.quantity}</div>
+                    </div>
+                  </div>
                   <div className="flex gap-2 pt-2 border-t border-border">
-                    <button onClick={() => { setEditing(i); setOpen(true); }} className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-2 text-sm rounded-md border border-input hover:bg-accent">
-                      <Pencil className="h-3.5 w-3.5" /> Edit
-                    </button>
-                    <button onClick={() => onDelete(i.id)} className="px-3 py-2 text-sm rounded-md border border-destructive/30 text-destructive hover:bg-destructive/10">
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
+                    {isAdmin && (
+                      <>
+                        <button onClick={() => { setEditing(i); setOpen(true); }} className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-2 text-sm rounded-md border border-input bg-card hover:bg-accent text-sm font-medium">
+                          <Pencil className="h-3.5 w-3.5" /> Edit
+                        </button>
+                        <button onClick={() => createFormForItem("ris", i)} className="px-3 py-2 text-sm rounded-md border border-blue-200 text-blue-700 font-medium hover:bg-blue-50">
+                          <ClipboardList className="h-3.5 w-3.5" /> RIS
+                        </button>
+                        <button onClick={() => createFormForItem("iar", i)} className="px-3 py-2 text-sm rounded-md border border-green-200 text-green-700 font-medium hover:bg-green-50">
+                          <FileCheck2 className="h-3.5 w-3.5" /> IAR
+                        </button>
+                        <button onClick={() => onDelete(i.id)} className="px-3 py-2 text-sm rounded-md border border-destructive text-destructive font-medium hover:bg-destructive/10">
+                          <Trash2 className="h-3.5 w-3.5" /> Delete
+                        </button>
+                      </>
+                    )}
                   </div>
-                )}
-              </MobileCard>
-            ))}
+                </div>
+              );
+            })}
             {paged.length === 0 && (
               <div className="p-12 text-center text-sm text-muted-foreground bg-card border border-border rounded-lg">
                 No items match your filters.
@@ -384,16 +457,7 @@ function Inventory() {
         )}
 
       </div>
-
-      {false && open && (
-        <ItemDialog
-          editing={editing}
-          cats={cats}
-          onClose={() => setOpen(false)}
-          onSaved={() => { setOpen(false); qc.invalidateQueries({ queryKey: ["items"] }); }}
-        />
-      )}
-      </div>}
+      </div>
     </>
   );
 }
@@ -451,18 +515,37 @@ function SpreadsheetInventory({ items, cats, sups, canEdit, onItemsChanged, onCa
     };
   }, [layoutOpen]);
   const monthsFor = (item: any) => monthlyPlan[item.id] || ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"].map((month, index) => Number(item[`${month}_quantity`] ?? (index === 0 ? item.stored_quantity ?? item.quantity : 0)) || 0);
+  const unitPriceFor = (item: any) => {
+    const savedPrice = Number(item.acquisition_cost || 0);
+    if (savedPrice > 0) return savedPrice;
+    const lots = item.price_balances || [];
+    const lotQuantity = lots.reduce((sum: number, lot: any) => sum + Number(lot.quantity || 0), 0);
+    return lotQuantity > 0
+      ? lots.reduce((sum: number, lot: any) => sum + Number(lot.quantity || 0) * Number(lot.unit_cost || 0), 0) / lotQuantity
+      : 0;
+  };
+  const inventoryAmountFor = (item: any) => {
+    const lots = item.price_balances || [];
+    if (lots.length) {
+      return lots.reduce((sum: number, lot: any) => {
+        const unitPrice = Number(lot.unit_cost || 0) || unitPriceFor(item);
+        return sum + Number(lot.quantity || 0) * unitPrice;
+      }, 0);
+    }
+    return Number(item.quantity || 0) * unitPriceFor(item);
+  };
   const isNewItem = (item: any) => !!item?.created_at && !seenNewIds.has(item.id) && Date.now() - new Date(item.created_at).getTime() < NEW_ITEM_WINDOW_MS;
   // Part I = items with barcode_value (PS-DBM catalog items from XLSX import)
   const part1Items = (items as any[]).filter((item: any) => item.barcode_value);
   // Part II = items without barcode_value (custom/manually added items)
   const part2Items = (items as any[]).filter((item: any) => !item.barcode_value);
-  const part1Total = part1Items.reduce((sum: number, item: any) => sum + monthsFor(item).reduce((all, q) => all + q, 0) * Number(item.acquisition_cost || 0), 0);
+  const part1Total = part1Items.reduce((sum: number, item: any) => sum + monthsFor(item).reduce((all, q) => all + q, 0) * unitPriceFor(item), 0);
   const planGroups = part1Items.reduce<Record<string, any[]>>((groups, item: any) => {
     const cat = item.category?.name || "PS-DBM SUPPLIES";
     (groups[cat] ||= []).push(item);
     return groups;
   }, {});
-  const part2Total = part2Items.reduce((sum: number, item: any) => sum + monthsFor(item).reduce((all, quantity) => all + quantity, 0) * Number(item.acquisition_cost || 0), 0);
+  const part2Total = part2Items.reduce((sum: number, item: any) => sum + monthsFor(item).reduce((all, quantity) => all + quantity, 0) * unitPriceFor(item), 0);
   const itemGroups = part2Items.reduce<Record<string, any[]>>((groups, item: any) => {
     const cat = item.category?.name || (item.item_type === "material" ? "MATERIALS" : "SUPPLIES");
     (groups[cat] ||= []).push(item);
@@ -483,8 +566,8 @@ function SpreadsheetInventory({ items, cats, sups, canEdit, onItemsChanged, onCa
     (groups[cat] ||= []).push(item);
     return groups;
   }, {});
-  const compactPart1Total = compactPart1.reduce((sum: number, item: any) => sum + monthsFor(item).reduce((all, q) => all + q, 0) * Number(item.acquisition_cost || 0), 0);
-  const compactPart2Total = compactPart2.reduce((sum: number, item: any) => sum + monthsFor(item).reduce((all, q) => all + q, 0) * Number(item.acquisition_cost || 0), 0);
+  const compactPart1Total = compactPart1.reduce((sum: number, item: any) => sum + inventoryAmountFor(item), 0);
+  const compactPart2Total = compactPart2.reduce((sum: number, item: any) => sum + inventoryAmountFor(item), 0);
   const deleteSingleItem = async (item: any) => {
     if (!confirm(`Permanently delete "${item.name}" from the plan? This cannot be undone.`)) return;
     try {
@@ -573,6 +656,11 @@ function SpreadsheetInventory({ items, cats, sups, canEdit, onItemsChanged, onCa
     } catch (error: any) {
       toast.error(error?.message ?? "Item update failed");
     }
+  };
+  const saveDisplayedItemName = async (item: any, value: string) => {
+    const nextName = value.trim();
+    if (nextName === displayItemName(item.name)) return;
+    await saveItem(item, { name: nextName });
   };
   const toggleSelected = (id: string) => setSelected((current) => {
     const next = new Set(current);
@@ -840,7 +928,7 @@ function SpreadsheetInventory({ items, cats, sups, canEdit, onItemsChanged, onCa
               const months = monthsFor(item);
               const price = Number(item.acquisition_cost || 0);
               const totalQty = months.reduce((sum, q) => sum + q, 0);
-              const code = item.barcode_value || item.qr_code_value || "";
+              const code = displayedProductCode(item);
               const qrValue = item.qr_code_value || item.barcode_value || item.id;
               return (
                 <tr key={item.id || code} className={`${selected.has(item.id) ? "is-selected" : ""}`} onPointerDown={() => startLongPress(item.id)} onPointerUp={cancelLongPress} onPointerLeave={cancelLongPress} onPointerCancel={cancelLongPress}>
@@ -850,8 +938,8 @@ function SpreadsheetInventory({ items, cats, sups, canEdit, onItemsChanged, onCa
                   <td>
                     <span className="app-cse-product">
                       {isNewItem(item) && <i className="app-cse-new-badge" title="Added in the last 24 hours">New</i>}
-                      <button type="button" className="app-cse-qr-button" onPointerDown={(event) => event.stopPropagation()} onClick={(event) => { event.stopPropagation(); setQrItem(item); }} aria-label={`View QR code for ${item.name}`}><img src={`https://api.qrserver.com/v1/create-qr-code/?size=96x96&format=svg&data=${encodeURIComponent(qrValue)}`} alt="" title={qrValue} loading="lazy" /></button>
-                      <span><input disabled={!canEdit} defaultValue={item.name} onBlur={(event) => saveItem(item, { name: event.target.value })} /><small>{item.description || ""}</small></span>
+                      <button type="button" className="app-cse-qr-button" onPointerDown={(event) => event.stopPropagation()} onClick={(event) => { event.stopPropagation(); setQrItem(item); }} aria-label={`View QR code for ${item.name}`}><img src={`https://api.qrserver.com/v1/create-qr-code/?size=96x96&format=svg&data=${encodeURIComponent(qrValue)}`} alt="" loading="lazy" /></button>
+                      <span><input disabled={!canEdit} defaultValue={displayItemName(item.name)} onBlur={(event) => saveDisplayedItemName(item, event.target.value)} /><small>{item.description || ""}</small></span>
                     </span>
                   </td>
                   <td><input disabled={!canEdit} defaultValue={item.unit} onBlur={(event) => saveItem(item, { unit: event.target.value })} /></td>
@@ -885,12 +973,11 @@ function SpreadsheetInventory({ items, cats, sups, canEdit, onItemsChanged, onCa
   // ── Easy view: friendly grouped cards — search, totals, and quick edit/delete. ──
   const easyCard = (item: any, rowIndex: number) => {
     const months = monthsFor(item);
-    const price = Number(item.acquisition_cost || 0);
     const plannedQty = months.reduce((sum, q) => sum + q, 0);
     const totalQty = item.price_balances?.length
       ? item.price_balances.reduce((sum: number, lot: any) => sum + Number(lot.quantity || 0), 0)
       : Number(item.quantity ?? plannedQty) || 0;
-    const code = item.barcode_value || item.qr_code_value || "";
+    const code = displayedProductCode(item);
     const qrValue = item.qr_code_value || item.barcode_value || item.id;
     return (
       <article key={item.id || code} className={`app-cse-easy-card ${selected.has(item.id) ? "is-selected" : ""}`} onPointerDown={() => startLongPress(item.id)} onPointerUp={cancelLongPress} onPointerLeave={cancelLongPress} onPointerCancel={cancelLongPress}>
@@ -898,14 +985,13 @@ function SpreadsheetInventory({ items, cats, sups, canEdit, onItemsChanged, onCa
           {canEdit && selected.size > 0 ? <input className="app-cse-select-box" type="checkbox" checked={selected.has(item.id)} onPointerDown={(event) => event.stopPropagation()} onChange={() => toggleSelected(item.id)} aria-label={`Select ${item.name}`} /> : <span className="app-cse-easy-card-count">{rowIndex + 1}</span>}
           <span className="app-cse-easy-card-code">Stock No. {item.stock_number || "—"} · {code || item.category?.name || "—"}</span>
           {isNewItem(item) && <i className="app-cse-new-badge" title="Added in the last 24 hours">New</i>}
-          <button type="button" className="app-cse-qr-button" onPointerDown={(event) => event.stopPropagation()} onClick={(event) => { event.stopPropagation(); setQrItem(item); }} aria-label={`View QR code for ${item.name}`}><img src={`https://api.qrserver.com/v1/create-qr-code/?size=96x96&format=svg&data=${encodeURIComponent(qrValue)}`} alt="" title={qrValue} loading="lazy" /></button>
+          <button type="button" className="app-cse-qr-button" onPointerDown={(event) => event.stopPropagation()} onClick={(event) => { event.stopPropagation(); setQrItem(item); }} aria-label={`View QR code for ${item.name}`}><img src={`https://api.qrserver.com/v1/create-qr-code/?size=96x96&format=svg&data=${encodeURIComponent(qrValue)}`} alt="" loading="lazy" /></button>
         </div>
-        <h3 className="app-cse-easy-card-name" title={item.name}>{item.name}</h3>
+        <h3 className="app-cse-easy-card-name" title={displayItemName(item.name)}>{displayItemName(item.name)}</h3>
         {item.description && <p className="app-cse-easy-card-desc">{item.description}</p>}
         <dl className="app-cse-easy-card-meta">
           <div><dt>Unit</dt><dd>{item.unit || "—"}</dd></div>
           <div><dt>Total Qty</dt><dd>{totalQty}</dd></div>
-          {!item.price_balances?.length && <div><dt>Unit Price</dt><dd>₱ {peso(price)}</dd></div>}
         </dl>
         {canEdit && (
           <div className="app-cse-easy-card-actions">
@@ -936,7 +1022,7 @@ function SpreadsheetInventory({ items, cats, sups, canEdit, onItemsChanged, onCa
   };
 
   return (
-    <main className="app-cse-shell">
+    <main className="app-cse-shell" data-ui-build="feature-neil">
       {layout === "template" && (
       <section className="app-cse-sheet app-cse-template">
         <header className="app-cse-template-header">
@@ -979,10 +1065,10 @@ function SpreadsheetInventory({ items, cats, sups, canEdit, onItemsChanged, onCa
                   const months = monthsFor(item);
                   const price = Number(item.acquisition_cost || 0);
                   const totalQty = months.reduce((sum, q) => sum + q, 0);
-                  const code = item.barcode_value || item.qr_code_value || "";
+                  const code = displayedProductCode(item);
                   const qrValue = item.qr_code_value || item.barcode_value || item.id;
                   const qrUrl = `https://api.qrserver.com/v1/create-qr-code/?size=96x96&format=svg&data=${encodeURIComponent(qrValue)}`;
-                  return <tr className={`app-cse-item ${selected.has(item.id) ? "is-selected" : ""}`} key={item.id || code} onPointerDown={() => startLongPress(item.id)} onPointerUp={cancelLongPress} onPointerLeave={cancelLongPress} onPointerCancel={cancelLongPress}><td>{canEdit && selected.size > 0 ? <input className="app-cse-select-box" type="checkbox" checked={selected.has(item.id)} onPointerDown={(event) => event.stopPropagation()} onChange={() => toggleSelected(item.id)} aria-label={`Select ${item.name}`} /> : catIndex + 1}{selected.has(item.id) && <i className="app-cse-selected-dot" />}</td><td><input disabled={!canEdit} defaultValue={code} placeholder={item.category?.name || "Code"} onBlur={(event) => saveItem(item, { barcode_value: event.target.value })} /></td><td><span className="app-cse-product">{isNewItem(item) && <i className="app-cse-new-badge" title="Added in the last 24 hours">New</i>}<button type="button" className="app-cse-qr-button" onPointerDown={(event) => event.stopPropagation()} onClick={(event) => { event.stopPropagation(); setQrItem(item); }} aria-label={`View QR code for ${item.name}`}><img src={qrUrl} alt="" title={qrValue} loading="lazy" /></button><span><input disabled={!canEdit} defaultValue={item.name} onBlur={(event) => saveItem(item, { name: event.target.value })} /><small>{item.description || ""}</small></span></span></td><td><input disabled={!canEdit} defaultValue={item.unit} onBlur={(event) => saveItem(item, { unit: event.target.value })} /></td>{cells(months, price).map((value, cellIndex) => <td key={cellIndex}>{cellIndex % 5 < 3 ? <input disabled={!canEdit} type="number" min="0" defaultValue={value} onBlur={(event) => saveMonthlyPlan(item.id, Math.floor(cellIndex / 5) * 3 + (cellIndex % 5), event.target.value)} /> : value}</td>)}<td>{totalQty}</td><td><input disabled={!canEdit} type="number" min="0" step=".01" defaultValue={price} onBlur={(event) => saveItem(item, { acquisition_cost: Number(event.target.value) || 0 })} /></td><td>{peso(totalQty * price)}</td></tr>;
+                  return <tr className={`app-cse-item ${selected.has(item.id) ? "is-selected" : ""}`} key={item.id || code} onPointerDown={() => startLongPress(item.id)} onPointerUp={cancelLongPress} onPointerLeave={cancelLongPress} onPointerCancel={cancelLongPress}><td>{canEdit && selected.size > 0 ? <input className="app-cse-select-box" type="checkbox" checked={selected.has(item.id)} onPointerDown={(event) => event.stopPropagation()} onChange={() => toggleSelected(item.id)} aria-label={`Select ${item.name}`} /> : catIndex + 1}{selected.has(item.id) && <i className="app-cse-selected-dot" />}</td><td><input disabled={!canEdit} defaultValue={code} placeholder={item.category?.name || "Code"} onBlur={(event) => saveItem(item, { barcode_value: event.target.value })} /></td><td><span className="app-cse-product">{isNewItem(item) && <i className="app-cse-new-badge" title="Added in the last 24 hours">New</i>}<button type="button" className="app-cse-qr-button" onPointerDown={(event) => event.stopPropagation()} onClick={(event) => { event.stopPropagation(); setQrItem(item); }} aria-label={`View QR code for ${item.name}`}><img src={qrUrl} alt="" loading="lazy" /></button><span><input disabled={!canEdit} defaultValue={displayItemName(item.name)} onBlur={(event) => saveDisplayedItemName(item, event.target.value)} /><small>{item.description || ""}</small></span></span></td><td><input disabled={!canEdit} defaultValue={item.unit} onBlur={(event) => saveItem(item, { unit: event.target.value })} /></td>{cells(months, price).map((value, cellIndex) => <td key={cellIndex}>{cellIndex % 5 < 3 ? <input disabled={!canEdit} type="number" min="0" defaultValue={value} onBlur={(event) => saveMonthlyPlan(item.id, Math.floor(cellIndex / 5) * 3 + (cellIndex % 5), event.target.value)} /> : value}</td>)}<td>{totalQty}</td><td><input disabled={!canEdit} type="number" min="0" step=".01" defaultValue={price} onBlur={(event) => saveItem(item, { acquisition_cost: Number(event.target.value) || 0 })} /></td><td>{peso(totalQty * price)}</td></tr>;
                 })
               ])}
               <tr className="app-cse-part"><td colSpan={27}>PART II. OTHER ITEMS NOT AVAILABLE AT PS-DBM BUT ARE REGULARLY PURCHASED FROM OTHER SOURCES</td></tr>
@@ -992,10 +1078,10 @@ function SpreadsheetInventory({ items, cats, sups, canEdit, onItemsChanged, onCa
                   const months = monthsFor(item);
                   const price = Number(item.acquisition_cost || 0);
                   const quantity = months.reduce((sum, value) => sum + value, 0);
-                  const code = item.barcode_value || item.qr_code_value || "";
+                  const code = displayedProductCode(item);
                   const qrValue = item.qr_code_value || item.barcode_value || item.id;
                   const qrUrl = `https://api.qrserver.com/v1/create-qr-code/?size=96x96&format=svg&data=${encodeURIComponent(qrValue)}`;
-                  return <tr className={`app-cse-item ${selected.has(item.id) ? "is-selected" : ""}`} key={item.id} onPointerDown={() => startLongPress(item.id)} onPointerUp={cancelLongPress} onPointerLeave={cancelLongPress} onPointerCancel={cancelLongPress}><td>{canEdit && selected.size > 0 ? <input className="app-cse-select-box" type="checkbox" checked={selected.has(item.id)} onPointerDown={(event) => event.stopPropagation()} onChange={() => toggleSelected(item.id)} aria-label={`Select ${item.name}`} /> : catIndex + 1}{selected.has(item.id) && <i className="app-cse-selected-dot" />}</td><td><input disabled={!canEdit} defaultValue={code} placeholder={item.category?.name || "Code"} onBlur={(event) => saveItem(item, { barcode_value: event.target.value })} /></td><td><span className="app-cse-product">{isNewItem(item) && <i className="app-cse-new-badge" title="Added in the last 24 hours">New</i>}<button type="button" className="app-cse-qr-button" onPointerDown={(event) => event.stopPropagation()} onClick={(event) => { event.stopPropagation(); setQrItem(item); }} aria-label={`View QR code for ${item.name}`}><img src={qrUrl} alt="" title={qrValue} loading="lazy" /></button><span><input disabled={!canEdit} defaultValue={item.name} onBlur={(event) => saveItem(item, { name: event.target.value })} /><small>{item.description || ""}</small></span></span></td><td><input disabled={!canEdit} defaultValue={item.unit} onBlur={(event) => saveItem(item, { unit: event.target.value })} /></td>{cells(months, price).map((value, cellIndex) => <td key={cellIndex}>{cellIndex % 5 < 3 ? <input disabled={!canEdit} type="number" min="0" defaultValue={value} onBlur={(event) => saveMonthlyPlan(item.id, Math.floor(cellIndex / 5) * 3 + (cellIndex % 5), event.target.value)} /> : value}</td>)}<td>{quantity}</td><td><input disabled={!canEdit} type="number" min="0" step=".01" defaultValue={price} onBlur={(event) => saveItem(item, { acquisition_cost: Number(event.target.value) || 0 })} /></td><td>{peso(quantity * price)}</td></tr>;
+                  return <tr className={`app-cse-item ${selected.has(item.id) ? "is-selected" : ""}`} key={item.id} onPointerDown={() => startLongPress(item.id)} onPointerUp={cancelLongPress} onPointerLeave={cancelLongPress} onPointerCancel={cancelLongPress}><td>{canEdit && selected.size > 0 ? <input className="app-cse-select-box" type="checkbox" checked={selected.has(item.id)} onPointerDown={(event) => event.stopPropagation()} onChange={() => toggleSelected(item.id)} aria-label={`Select ${item.name}`} /> : catIndex + 1}{selected.has(item.id) && <i className="app-cse-selected-dot" />}</td><td><input disabled={!canEdit} defaultValue={code} placeholder={item.category?.name || "Code"} onBlur={(event) => saveItem(item, { barcode_value: event.target.value })} /></td><td><span className="app-cse-product">{isNewItem(item) && <i className="app-cse-new-badge" title="Added in the last 24 hours">New</i>}<button type="button" className="app-cse-qr-button" onPointerDown={(event) => event.stopPropagation()} onClick={(event) => { event.stopPropagation(); setQrItem(item); }} aria-label={`View QR code for ${item.name}`}><img src={qrUrl} alt="" loading="lazy" /></button><span><input disabled={!canEdit} defaultValue={displayItemName(item.name)} onBlur={(event) => saveDisplayedItemName(item, event.target.value)} /><small>{item.description || ""}</small></span></span></td><td><input disabled={!canEdit} defaultValue={item.unit} onBlur={(event) => saveItem(item, { unit: event.target.value })} /></td>{cells(months, price).map((value, cellIndex) => <td key={cellIndex}>{cellIndex % 5 < 3 ? <input disabled={!canEdit} type="number" min="0" defaultValue={value} onBlur={(event) => saveMonthlyPlan(item.id, Math.floor(cellIndex / 5) * 3 + (cellIndex % 5), event.target.value)} /> : value}</td>)}<td>{quantity}</td><td><input disabled={!canEdit} type="number" min="0" step=".01" defaultValue={price} onBlur={(event) => saveItem(item, { acquisition_cost: Number(event.target.value) || 0 })} /></td><td>{peso(quantity * price)}</td></tr>;
                 })
               ])}
               <tr className="app-cse-grand"><td colSpan={26}>TOTAL APP-CSE REQUIREMENT (Part I + Part II)</td><td>{peso(part1Total + part2Total)}</td></tr>
@@ -1035,7 +1121,14 @@ function SpreadsheetInventory({ items, cats, sups, canEdit, onItemsChanged, onCa
         </section>
         <section className="app-cse-compact-part">
           <h2>PART II. OTHER ITEMS NOT AVAILABLE AT PS-DBM BUT ARE REGULARLY PURCHASED FROM OTHER SOURCES</h2>
-          {Object.entries(compactItemGroups).map(([category, categoryItems]) => compactCategory(category, categoryItems as any[]))}
+          {(() => {
+            let offset = 0;
+            return Object.entries(compactItemGroups).map(([category, categoryItems]) => {
+              const block = easyCategory(category, categoryItems as any[], offset);
+              offset += (categoryItems as any[]).length;
+              return block;
+            });
+          })()}
           {Object.keys(compactItemGroups).length === 0 && <p className="app-cse-compact-empty">{compactQuery ? `No Part II items match "${compactSearch}".` : "No Part II items yet — import an XLSX or add items."}</p>}
         </section>
         {summarySection}
@@ -1127,14 +1220,14 @@ function QRLabelDialog({ item, qrValue, peso, onClose }: { item: any; qrValue: s
         <div className="p-5">
           <div id="inventory-print-label" className="mx-auto max-w-xs rounded-lg border-2 border-slate-900 bg-white p-4 text-center text-slate-950">
             <div className="text-xs font-bold uppercase tracking-wider">TESDA Inventory</div>
-            <div className="mt-1 truncate text-base font-bold">{item.name}</div>
+            <div className="mt-1 truncate text-base font-bold">{displayItemName(item.name)}</div>
             {item.description && <div className="mt-0.5 text-[10px] text-slate-600">{item.description}</div>}
             {qrUrl ? (
               <img src={qrUrl} alt={`QR code for ${item.name}`} className="mx-auto mt-3 aspect-square w-52" />
             ) : (
               <div className="mx-auto mt-3 grid h-52 w-52 place-items-center bg-slate-100"><Loader2 className="h-6 w-6 animate-spin text-slate-400" /></div>
             )}
-            <div className="mt-2 break-all font-mono text-[10px]">{qrValue}</div>
+            {displayedProductCode(item) && <div className="mt-2 break-all font-mono text-[10px]">{displayedProductCode(item)}</div>}
             <div className="mt-2 text-[10px] text-slate-600">Scan with the Supplify inventory scanner</div>
             {(item.quantity != null || item.acquisition_cost != null) && (
               <div className="mt-2 flex justify-center gap-4 border-t border-slate-200 pt-2 text-[10px] text-slate-600">
@@ -1176,11 +1269,19 @@ const APP_CSE_DEFAULT_FIELDS: Record<string, string> = {
   approvedDate: "",
 };
 
+function displayedProductCode(item: any): string {
+  const barcode = String(item?.barcode_value || "").trim();
+  if (barcode && !/^ITEM:/i.test(barcode)) return barcode;
+  const qrCode = String(item?.qr_code_value || "").trim();
+  return qrCode && !/^ITEM:/i.test(qrCode) ? qrCode : "";
+}
+
 function CrudQrCatalog({ items, canEdit, onAdd, onEdit, onDelete }: any) {
   const [selected, setSelected] = useState<any | null>(null);
-  const code = selected?.qr_code_value || selected?.barcode_value || selected?.id || "";
-  const qrUrl = code ? `https://api.qrserver.com/v1/create-qr-code/?size=180x180&format=svg&data=${encodeURIComponent(code)}` : "";
-  return <section className="inventory-crud"><div className="inventory-crud-head"><div><h2>Inventory Catalog</h2><p>Live database records. Create, edit, delete, and scan QR codes here.</p></div>{canEdit && <button onClick={onAdd}>Add item</button>}</div><div className="inventory-crud-grid"><div className="inventory-crud-table"><table><thead><tr><th>Item</th><th>Qty</th><th>Unit cost</th><th>QR</th>{canEdit && <th>Actions</th>}</tr></thead><tbody>{items.map((item: any) => <tr key={item.id}><td><strong>{item.name}</strong><small>{item.description || (item.barcode_value ? "" : "No item code")}</small></td><td>{item.quantity} {item.unit}</td><td>{money(Number(item.acquisition_cost || 0))}</td><td><button className="inventory-qr-button" onClick={() => setSelected(item)}>View QR</button></td>{canEdit && <td><button className="inventory-text-button" onClick={() => onEdit(item)}>Edit</button><button className="inventory-text-button danger" onClick={() => onDelete(item.id)}>Delete</button></td>}</tr>)}</tbody></table></div>{selected && <aside className="inventory-qr-card"><button className="inventory-qr-close" onClick={() => setSelected(null)}>×</button><h3>{selected.name}</h3><img src={qrUrl} alt={`QR code for ${selected.name}`} /><code>{code}</code><button onClick={() => navigator.clipboard?.writeText(code)}>Copy code</button></aside>}</div></section>;
+  const qrValue = selected?.qr_code_value || selected?.barcode_value || selected?.id || "";
+  const code = displayedProductCode(selected);
+  const qrUrl = qrValue ? `https://api.qrserver.com/v1/create-qr-code/?size=180x180&format=svg&data=${encodeURIComponent(qrValue)}` : "";
+  return <section className="inventory-crud"><div className="inventory-crud-head"><div><h2>Inventory Catalog</h2><p>Live database records. Create, edit, delete, and scan QR codes here.</p></div>{canEdit && <button onClick={onAdd}>Add item</button>}</div><div className="inventory-crud-grid"><div className="inventory-crud-table"><table><thead><tr><th>Item</th><th>Qty</th><th>Unit cost</th><th>QR</th>{canEdit && <th>Actions</th>}</tr></thead><tbody>{items.map((item: any) => <tr key={item.id}><td><strong>{displayItemName(item.name)}</strong><small>{item.description || (item.barcode_value ? "" : "No item code")}</small></td><td>{item.quantity} {item.unit}</td><td>{money(Number(item.acquisition_cost || 0))}</td><td><button className="inventory-qr-button" onClick={() => setSelected(item)}>View QR</button></td>{canEdit && <td><button className="inventory-text-button" onClick={() => onEdit(item)}>Edit</button><button className="inventory-text-button danger" onClick={() => onDelete(item.id)}>Delete</button></td>}</tr>)}</tbody></table></div>{selected && <aside className="inventory-qr-card"><button className="inventory-qr-close" onClick={() => setSelected(null)}>×</button><h3>{displayItemName(selected.name)}</h3><img src={qrUrl} alt={`QR code for ${displayItemName(selected.name)}`} />{code && <code>{code}</code>}<button onClick={() => navigator.clipboard?.writeText(qrValue)}>Copy QR code</button></aside>}</div></section>;
 }
 
 function Th({ children, className = "" }: any) {

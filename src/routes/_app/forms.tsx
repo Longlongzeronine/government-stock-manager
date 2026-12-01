@@ -27,23 +27,34 @@ import { PageHeader } from "@/components/layout/AppShell";
 import { SummaryActions } from "@/components/common/SummaryActions";
 import { FUND_CLUSTER_OPTIONS, FundClusterControl } from "@/components/common/FundClusterControl";
 import { ItemDialog } from "@/components/inventory/ItemDialog";
+import { PpeDocumentFlow, type PpeDocumentType } from "@/components/forms/PpeDocumentFlow";
 import { exportCSV } from "@/lib/export";
+import { displayItemName } from "@/lib/item-display";
 import { useAuth } from "@/contexts/AuthContext";
+import { supabase } from "@/integrations/supabase/client";
 import {
   postIar,
   createIcsForm,
   createIcsItem,
+  listAccountabilityEvents,
+  listPpeDocuments,
+  listParForms,
+  listIcsForms,
   createFormsFlowBackup,
   createParForm,
   createParItem,
   createRisForm,
   createRisItem,
   createTransaction,
+  getNextIarNumberFromHistory,
   getNextRisNumberFromHistory,
   getRisFormDetails,
   getRisFormStatus,
+  listRisForms,
   getIarFormDetails,
   listIarForms,
+  listRecentIarReceiptItems,
+  listIarLineRemarks,
   listFormPersonnelMemory,
   listItems,
   listCategories,
@@ -51,17 +62,16 @@ import {
   rememberFormPersonnel,
   reserveNextFormNumber,
 } from "@/lib/data.functions";
+import { FORM_ACCESS_KEYS, FORM_DEFINITIONS } from "@/lib/form-definitions";
 
 export const Route = createFileRoute("/_app/forms")({
   head: () => ({ meta: [{ title: "Forms Flow - Supplify" }] }),
   component: FormsFlow,
 });
-
-type FlowTab = "iar" | "stock-card" | "ris" | "rsmi" | "rpci";
+type FlowTab = "iar" | "stock-card" | "ris" | "ics" | "rsmi" | "rpci" | "rspi" | "regspi" | PpeDocumentType;
 type PropertyFlow = "supplies" | "semi-expendable" | "ppe";
 type ViewMode = "preview" | "split";
 type Orientation = "portrait" | "landscape";
-
 type Item = {
   id: string;
   name: string;
@@ -95,6 +105,7 @@ type Transaction = {
   source_line_id?: string | null;
   product_description?: string | null;
   item?: Item;
+  display_status?: string;
 };
 
 type IarFormRecord = {
@@ -130,6 +141,41 @@ type IarFormDetails = IarFormRecord & {
   }>;
 };
 
+type IarLineRemark = {
+  item_id: string;
+  remarks?: string | null;
+  created_at?: string | null;
+};
+
+type IcsFormRecord = {
+  id: string;
+  ics_no: string;
+  ris_id?: string | null;
+  office?: string | null;
+  custodian_name?: string | null;
+  lines?: Array<{ item_id: string; quantity: number | string; remarks?: string | null }>;
+};
+
+type RegspiAccountabilityEvent = {
+  id: string;
+  item_id: string;
+  event_type: string;
+  reference_no?: string | null;
+  reported_by?: string | null;
+  from_custodian?: string | null;
+  to_custodian?: string | null;
+  notes?: string | null;
+  created_at: string;
+  quantity?: number | string | null;
+  ris_form_id?: string | null;
+  item_name?: string | null;
+  item_description?: string | null;
+  stock_number?: string | null;
+  unit?: string | null;
+  acquisition_cost?: number | string | null;
+  inventory_classification?: Item["inventory_classification"];
+};
+
 type RisFormDetails = {
   id: string;
   ris_no?: string | null;
@@ -146,6 +192,7 @@ type RisFormDetails = {
   verification_status?: string | null;
   verification_published_at?: string | null;
   status?: string | null;
+  property_flow?: PropertyFlow | null;
   created_at?: string | null;
   fund_cluster?: string | null;
   lines?: Array<{
@@ -153,7 +200,7 @@ type RisFormDetails = {
     item_id: string;
     quantity: number | string;
     remarks?: string | null;
-    item?: Pick<Item, "id" | "name" | "description" | "unit" | "stock_number"> | null;
+    item?: Pick<Item, "id" | "name" | "description" | "unit" | "stock_number" | "acquisition_cost"> | null;
   }>;
 };
 
@@ -211,6 +258,18 @@ type RisState = {
   issuedAt: string;
 };
 
+type IcsState = {
+  icsNo: string;
+  risNo: string;
+  office: string;
+  custodianName: string;
+  receivedFrom: string;
+  receivedFromDesignation: string;
+  receivedBy: string;
+  receivedByDesignation: string;
+  receiveDate: string;
+};
+
 type PersonnelRole =
   | "iar_accepted_by"
   | "ris_requested_by"
@@ -260,7 +319,7 @@ const FORM_DEFAULTS = {
 };
 
 function FormsFlow() {
-  const { canWrite, user } = useAuth();
+  const { canWrite: hasAnyWrite, user, developerMode, isAdmin } = useAuth();
   const queryClient = useQueryClient();
   const userName = user?.user_metadata?.full_name || user?.email || "";
   const today = new Date().toISOString().slice(0, 10);
@@ -268,13 +327,65 @@ function FormsFlow() {
 
   const [propertyFlow, setPropertyFlow] = useState<PropertyFlow>("supplies");
   const [tab, setTab] = useState<FlowTab>("iar");
+  const { data: permittedForms = [], isFetched: accessLoaded } = useQuery({
+    queryKey: ["form-access", user?.id],
+    enabled: Boolean(user?.id),
+    queryFn: async () => {
+      const results = await Promise.all(FORM_ACCESS_KEYS.map(async (formKey) => {
+        const { data, error } = await supabase.rpc("user_can_access_form", { _user_id: user!.id, _form_key: formKey });
+        if (error) throw error;
+        return data ? formKey : null;
+      }));
+      return results.filter((key): key is string => Boolean(key));
+    },
+  });
+  const effectivePermittedForms = developerMode ? FORM_ACCESS_KEYS : permittedForms;
+  const activeSection = propertyFlow === "supplies" ? "Supplies" : propertyFlow === "semi-expendable" ? "Semi-Expendable Property" : "PPE";
+  const activeFormKey = FORM_DEFINITIONS.find((definition) => definition.section === activeSection && FORM_KEY_BY_TAB[definition.formKey] === tab)?.formKey;
+  const canWrite = hasAnyWrite || (tab === "ris" && Boolean(activeFormKey && effectivePermittedForms.includes(activeFormKey)));
   const [viewMode, setViewMode] = useState<ViewMode>("split");
   const [orientation, setOrientation] = useState<Orientation>("portrait");
+  useEffect(() => {
+    if ((!accessLoaded && !developerMode) || !activeFormKey || developerMode) return;
+    if (!effectivePermittedForms.includes(activeFormKey)) return;
+    void supabase.rpc("check_and_log_form_access", { _form_key: activeFormKey, _action: "open" });
+  }, [accessLoaded, activeFormKey, effectivePermittedForms, developerMode]);
+  useEffect(() => {
+    if ((!accessLoaded && !developerMode) || !activeFormKey || developerMode || effectivePermittedForms.includes(activeFormKey)) return;
+    const permittedTab = FORM_DEFINITIONS
+      .filter((definition) => definition.section === activeSection && effectivePermittedForms.includes(definition.formKey))
+      .map((definition) => FORM_KEY_BY_TAB[definition.formKey] as FlowTab | undefined)
+      .find((candidate): candidate is FlowTab => Boolean(candidate));
+    setSelectedItemId("");
+    if (permittedTab) setTab(permittedTab);
+  }, [accessLoaded, activeFormKey, effectivePermittedForms, developerMode, activeSection]);
+  useEffect(() => {
+    if (["regspi", "ppe-ledger", "splc", "rpcppe", "rpcsp", "iirup"].includes(tab)) setOrientation("landscape");
+    else if (["par", "ptr", "itr", "rlsddp", "rrpe"].includes(tab)) setOrientation("portrait");
+  }, [tab]);
   const [zoom, setZoom] = useState(1);
   const [selectedItemId, setSelectedItemId] = useState("");
   const [loadingIarReceiptId, setLoadingIarReceiptId] = useState("");
+
+    // When navigated from the Inventory page with a pending form item, pre-select it.
+    useEffect(() => {
+      try {
+        const raw = sessionStorage.getItem("app-cse-pending-form-item");
+        if (!raw) return;
+        const pending = JSON.parse(raw);
+        const now = Date.now();
+        if (!pending || !pending.itemId || now - (pending.timestamp || 0) > 5 * 60 * 1000) {
+          sessionStorage.removeItem("app-cse-pending-form-item");
+          return;
+        }
+        setSelectedItemId(pending.itemId);
+        sessionStorage.removeItem("app-cse-pending-form-item");
+        toast.success(`Ready to add "${pending.itemName}" to a new ${pending.formType.toUpperCase()}.`);
+      } catch {}
+    }, []);
   const [loadingRisIssueId, setLoadingRisIssueId] = useState("");
   const [loadedRisId, setLoadedRisId] = useState("");
+  const [risDropdownOpen, setRisDropdownOpen] = useState(false);
   const formPreviewRef = useRef<HTMLDivElement | null>(null);
   const [reportMonth, setReportMonth] = useState(today.slice(0, 7));
   const [rpciStartDate, setRpciStartDate] = useState(`${today.slice(0, 4)}-01-01`);
@@ -282,6 +393,7 @@ function FormsFlow() {
   const [activeFundCluster, setActiveFundCluster] = useState(FORM_DEFAULTS.fundCluster);
   const stockCardFundCluster = activeFundCluster;
   const risFundCluster = activeFundCluster;
+  const icsFundCluster = activeFundCluster;
   const rsmiFundCluster = activeFundCluster;
   const rpciFundCluster = activeFundCluster;
   const [rpciEntries, setRpciEntries] = useState<Record<string, RpciEntry>>({});
@@ -305,7 +417,7 @@ function FormsFlow() {
   function setFormsFundCluster(value: string) {
     setActiveFundCluster(value);
     setIar((current) => current.fundCluster === value ? current : { ...current, fundCluster: value });
-    const clusterItemIds = getIarItemIdsForCluster(transactions, iarForms, value);
+    const clusterItemIds = getIarItemIdsForCluster(transactions, iarForms, value, stockBalanceItems);
     if (!clusterItemIds.has(selectedItemId)) {
       setSelectedItemId(pickerItems.find((item) => clusterItemIds.has(item.id))?.id || "");
     }
@@ -343,6 +455,40 @@ function FormsFlow() {
   risStateRef.current = ris;
   const [risLines, setRisLines] = useState<Line[]>([blankLine()]);
   const [risValidationAttempted, setRisValidationAttempted] = useState(false);
+  const [savedRisId, setSavedRisId] = useState<string | null>(null);
+  const [ics, setIcs] = useState<IcsState>({
+    icsNo: "",
+    risNo: "",
+    office: FORM_DEFAULTS.issuedBy,
+    custodianName: FORM_DEFAULTS.custodian,
+    receivedFrom: FORM_DEFAULTS.custodian,
+    receivedFromDesignation: "Sr. TESDS / Supply Officer",
+    receivedBy: FORM_DEFAULTS.receivedBy,
+    receivedByDesignation: FORM_DEFAULTS.receivedDesignation,
+    receiveDate: today,
+  });
+  useEffect(() => {
+    let cancelled = false;
+    void reserveNextIcsNumber(today).then((nextIcsNo) => {
+      if (!cancelled && nextIcsNo) {
+        setIcs((current) => current.icsNo ? current : { ...current, icsNo: nextIcsNo });
+      }
+    });
+    return () => { cancelled = true; };
+  }, [today]);
+  const [icsLines, setIcsLines] = useState<Line[]>(Array.from({ length: 3 }, (_, i) => {
+    const initialItem = i === 0 ? selectedItemId : "";
+    return {
+      id: createId(),
+      item_id: initialItem,
+      quantity: "",
+      unitCost: "",
+      remarks: "",
+      productDescription: "",
+    };
+  }));
+  const [icsValidationAttempted, setIcsValidationAttempted] = useState(false);
+  const [iarValidationAttempted, setIarValidationAttempted] = useState(false);
   const [saving, setSaving] = useState(false);
   const postingIar = useRef(false);
   const draftHydrated = useRef(false);
@@ -350,6 +496,7 @@ function FormsFlow() {
   const draftRestored = useRef(false);
   const initializedPersonnel = useRef(false);
   const initializedRisNumber = useRef(false);
+  const initializedIarNumber = useRef(false);
 
   // Forms Flow route unmounts during page navigation. Keep drafts in this
   // browser session so switching to Inventory/Stock Card cannot erase input.
@@ -366,7 +513,10 @@ function FormsFlow() {
         if (Array.isArray(draft.iarLines)) setIarLines(draft.iarLines);
         if (draft.ris) setRis(draft.ris);
         if (Array.isArray(draft.risLines)) setRisLines(draft.risLines);
+        if (draft.ics) setIcs({ ...draft.ics, icsNo: "" });
+        if (Array.isArray(draft.icsLines)) setIcsLines(draft.icsLines);
         if (draft.loadedRisId) setLoadedRisId(draft.loadedRisId);
+        if (draft.savedRisId) setSavedRisId(draft.savedRisId);
         if (draft.propertyFlow) setPropertyFlow(draft.propertyFlow);
         if (draft.tab) setTab(draft.tab);
         if (draft.selectedItemId) setSelectedItemId(draft.selectedItemId);
@@ -385,10 +535,23 @@ function FormsFlow() {
     }
     try {
       sessionStorage.setItem("forms-flow-draft-v1", JSON.stringify({
-        iar, iarLines, ris, risLines, propertyFlow, tab, selectedItemId, loadedRisId,
+        iar, iarLines, ris, risLines, ics: { ...ics, icsNo: "" }, icsLines, propertyFlow, tab, selectedItemId, loadedRisId, savedRisId,
       }));
     } catch { /* Browser storage may be unavailable. */ }
-  }, [iar, iarLines, ris, risLines, propertyFlow, tab, selectedItemId, loadedRisId]);
+  }, [iar, iarLines, ris, risLines, ics, icsLines, propertyFlow, tab, selectedItemId, loadedRisId, savedRisId]);
+
+  const { data: semiExRisForms = [], isFetching: isFetchingSemiExRis, refetch: refetchSemiExRis } = useQuery({
+    queryKey: ["ris-forms", "semi-expendable"],
+    queryFn: () => listRisForms({ data: { property_flow: "semi-expendable" } }),
+    enabled: tab === "ics" && propertyFlow === "semi-expendable",
+    refetchInterval: tab === "ics" && propertyFlow === "semi-expendable" ? 15_000 : false,
+  });
+  const risOptions = useMemo(
+    () => semiExRisForms
+      .filter((form: any) => ["pending", "approved", "issued", "verified"].includes(String(form.status || "").toLowerCase()))
+      .map((form: any) => ({ id: String(form.id), risNo: String(form.ris_no || "") })),
+    [semiExRisForms],
+  );
 
   // Refresh after form saves; avoid polling during editing so picker input and
   // form state stay stable while user types.
@@ -406,12 +569,70 @@ function FormsFlow() {
     refetchOnWindowFocus: false,
   });
 
+  const {
+    data: risFormRecords = [],
+    isLoading: isLoadingRisFormRecords,
+    error: risFormRecordsError,
+  } = useQuery({
+    queryKey: ["risForms", "history", user?.id],
+    queryFn: () => listRisForms({ data: { created_by: user?.id } }),
+    enabled: Boolean(user?.id),
+    staleTime: 30_000,
+    refetchInterval: 30_000,
+    refetchOnWindowFocus: true,
+    refetchOnMount: "always",
+  });
+
+  const {
+    data: iarReceiptItems = [],
+    isLoading: isLoadingIarReceiptItems,
+    error: iarReceiptItemsError,
+  } = useQuery({
+    queryKey: ["iar-receipt-items", "forms-flow"],
+    queryFn: () => listRecentIarReceiptItems(),
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
+  });
+
   const { data: iarForms = [] } = useQuery({
     queryKey: ["iar-forms"],
     queryFn: () => listIarForms() as Promise<IarFormRecord[]>,
     staleTime: 30_000,
     refetchOnWindowFocus: false,
   });
+
+  // Remarks typed on IAR receipt lines, newest first, keyed by inventory item so
+  // a RIS line can show what the item was received with.
+  const { data: iarLineRemarks = [] } = useQuery({
+    queryKey: ["iar-line-remarks"],
+    queryFn: () => listIarLineRemarks() as Promise<IarLineRemark[]>,
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
+  });
+  const risRemarksByItem = useMemo(() => {
+    const map: Record<string, string> = {};
+    for (const row of iarLineRemarks) {
+      const remark = String(row.remarks || "").trim();
+      if (row.item_id && remark && !map[row.item_id]) map[row.item_id] = remark;
+    }
+    return map;
+  }, [iarLineRemarks]);
+
+  // Fill RIS rows that already have an item but no remark of their own (restored
+  // drafts, refreshed data) with the remark recorded when the item was received.
+  useEffect(() => {
+    if (loadedRisId) return;
+    setRisLines((current) => {
+      let changed = false;
+      const next = current.map((line) => {
+        const inherited = line.item_id ? risRemarksByItem[line.item_id] : "";
+        if (!inherited || line.remarks.trim()) return line;
+        changed = true;
+        return { ...line, remarks: inherited };
+      });
+      return changed ? next : current;
+    });
+  }, [risRemarksByItem, loadedRisId]);
   const iarFundClusterOptions = useMemo(
     () => [...new Set([
       ...FUND_CLUSTER_OPTIONS,
@@ -432,11 +653,6 @@ function FormsFlow() {
     () => groupPersonnelMemory(personnelMemory as PersonnelMemory[]),
     [personnelMemory],
   );
-  const clusterItemIds = useMemo(
-    () => getIarItemIdsForCluster(transactions, iarForms, activeFundCluster),
-    [transactions, iarForms, activeFundCluster],
-  );
-
   useEffect(() => {
     if (draftRestored.current) return;
     if (initializedPersonnel.current || personnelMemory.length === 0) return;
@@ -454,6 +670,16 @@ function FormsFlow() {
       receivedBy: latest.ris_received_by?.[0] || current.receivedBy,
     }));
   }, [personnelMemory]);
+
+  useEffect(() => {
+    if (draftRestored.current || initializedIarNumber.current) return;
+    initializedIarNumber.current = true;
+    void getNextIarNumberFromHistory({ data: { date: today } })
+      .then((iarNo) => {
+        if (iarNo) setIar((current) => ({ ...current, iarNo }));
+      })
+      .catch((error) => console.error("Unable to sync IAR number from history:", errorMessage(error)));
+  }, [today]);
 
   useEffect(() => {
     if (initializedRisNumber.current) return;
@@ -488,23 +714,69 @@ function FormsFlow() {
     () => items.filter((item) => itemMatchesPropertyFlow(item, propertyFlow)),
     [items, propertyFlow],
   );
-  // Forms Flow item pickers search the WHOLE Inventory page data so every
-  // inventory record is selectable (not only the current property flow), while
-  // the current flow's items are kept first in the list.
-  const pickerItems = useMemo(() => {
-    const flowIds = new Set(flowItems.map((item) => item.id));
-    return [...flowItems, ...items.filter((item) => !flowIds.has(item.id))];
-  }, [items, flowItems]);
+  // Forms Flow item pickers only show items matching the current property flow
+  // so a Semi-Expendable item cannot be picked in a Supplies IAR, and vice versa.
+  const pickerItems = useMemo(() => flowItems, [flowItems]);
   // Use the Stock Card ledger balance as the available quantity throughout
   // the issue and RPCI forms. Keep item identity and descriptive fields from
   // Inventory, but replace quantity with the balance shown on Stock Card.
   const stockBalanceItems = useMemo(
     () => pickerItems.map((item) => ({
       ...item,
-      quantity: getStockRows(item, transactions).at(-1)?.balance ?? (Number(item.quantity) || 0),
+      quantity: getStockRows(item, transactions, activeFundCluster, iarForms).at(-1)?.balance ?? (Number(item.quantity) || 0),
     })),
-    [pickerItems, transactions],
+    [pickerItems, transactions, activeFundCluster, iarForms],
   );
+  const clusterItemIds = useMemo(
+    () => getIarItemIdsForCluster(transactions, iarForms, activeFundCluster, stockBalanceItems),
+    [transactions, iarForms, activeFundCluster, stockBalanceItems],
+  );
+  const risItemClusters = useMemo(
+    () => getIarItemClusters(transactions, iarForms, stockBalanceItems),
+    [transactions, iarForms, stockBalanceItems],
+  );
+  // Keep the RIS Fund Cluster in sync with the inventory fund cluster of the
+  // items selected on the RIS lines (e.g. inventory 01-MOOE => form shows 01-MOOE).
+  useEffect(() => {
+    const validRisLines = risLines.filter(
+      (line) => line.item_id && Number(line.quantity) > 0,
+    );
+    if (validRisLines.length === 0) return;
+    const resolvedCluster = resolveRisClusterFromLines(
+      validRisLines,
+      risItemClusters,
+    );
+    if (!resolvedCluster) return;
+    if (
+      normalizeFundCluster(risFundCluster) !==
+      normalizeFundCluster(resolvedCluster)
+    ) {
+      setFormsFundCluster(resolvedCluster);
+    }
+  }, [risLines, risItemClusters, risFundCluster]);
+
+  // Block manual Fund Cluster picks that conflict with the inventory fund
+  // cluster of the selected RIS line items (e.g. inventory 01-MOOE must not be
+  // switched to 06-SSP, and vice versa).
+  function setRisFundCluster(value: string) {
+    const validRisLines = risLines.filter(
+      (line) => line.item_id && Number(line.quantity) > 0,
+    );
+    const resolvedCluster =
+      validRisLines.length > 0
+        ? resolveRisClusterFromLines(validRisLines, risItemClusters)
+        : "";
+    if (
+      resolvedCluster &&
+      normalizeFundCluster(value) !== normalizeFundCluster(resolvedCluster)
+    ) {
+      toast.error(
+        `Fund cluster cannot be "${value}"; the selected inventory items are "${resolvedCluster}".`,
+      );
+      return;
+    }
+    setFormsFundCluster(value);
+  }
   const acceptedStockItems = useMemo(
     () => getAcceptedStockItems(stockBalanceItems, transactions).filter((item) => clusterItemIds.has(item.id)),
     [stockBalanceItems, transactions, clusterItemIds],
@@ -528,9 +800,19 @@ function FormsFlow() {
     (item: Item) => item.id === selectedItemId,
   );
   const stockRows = useMemo(
-    () => getStockRows(selectedItem, transactions),
-    [selectedItem, transactions],
+    () => getStockRows(selectedItem, transactions, activeFundCluster, iarForms),
+    [selectedItem, transactions, activeFundCluster, iarForms],
   );
+  useEffect(() => {
+    if (!selectedItem || icsLines.length === 0) return;
+    const firstLine = icsLines[0];
+    if (firstLine && firstLine.item_id === selectedItemId) {
+      setIcsLines((prev) => [
+        { ...prev[0], unitCost: String(Number(selectedItem.acquisition_cost || 0)), productDescription: selectedItem.description || "" },
+        ...prev.slice(1),
+      ]);
+    }
+  }, [selectedItem, selectedItemId]);
   async function loadIarReceipt(transaction: Transaction) {
     const reference = extractReference(transaction.remarks).replace(/^IAR\s*/i, "").trim();
     const listedForm = iarForms.find((form) => form.id === transaction.source_form_id)
@@ -667,9 +949,93 @@ function FormsFlow() {
       setLoadingRisIssueId("");
     }
   }
+
+  async function handleRisSelect(risNo: string, risId: string) {
+    try {
+      // Fetch full RIS form details including line items
+      const risForm = await getRisFormDetails({ data: { id: risId } });
+      if (!risForm) {
+        setRisDropdownOpen(false);
+        return toast.error("Failed to load RIS form details.");
+      }
+
+      // Populate ICS header fields from RIS
+      setIcs((current) => ({
+        ...current,
+        risNo: risForm.ris_no || risNo,
+        office: risForm.office || "",
+        custodianName: risForm.received_by || risForm.requested_by || "",
+        receivedFrom: risForm.issued_by || "",
+        receiveDate: risForm.issued_date || today,
+      }));
+
+      // Convert RIS line items to ICS lines
+      const risLines = Array.isArray(risForm.lines) ? risForm.lines : [];
+      const icsLines: Line[] = risLines.map((line: any) => ({
+        id: createId(),
+        item_id: line.item_id || "",
+        quantity: String(line.quantity || ""),
+        unitCost: String(line.item?.acquisition_cost || ""),
+        remarks: line.remarks || "",
+        productDescription: line.item?.description || line.item?.name || "",
+      }));
+
+      setIcsLines(icsLines.length ? icsLines : [blankLine()]);
+      setLoadedRisId(risId);
+      setSavedRisId(risId);
+      setRisDropdownOpen(false);
+      toast.success(`RIS ${risNo} loaded into ICS.`);
+    } catch (error) {
+      setRisDropdownOpen(false);
+      toast.error(`Failed to load RIS: ${errorMessage(error)}`);
+    }
+  }
   const rsmiRows = useMemo(
     () => getRsmiRows(transactions, reportMonth, activeFundCluster, iarForms),
     [transactions, reportMonth, activeFundCluster, iarForms],
+  );
+  const { data: regspiIcsForms = [] } = useQuery({
+    queryKey: ["ics-forms", "regspi"],
+    queryFn: () => listIcsForms() as Promise<IcsFormRecord[]>,
+    enabled: tab === "regspi",
+  });
+  const { data: regspiEvents = [] } = useQuery({
+    queryKey: ["accountability-events", "regspi"],
+    queryFn: () => listAccountabilityEvents() as Promise<RegspiAccountabilityEvent[]>,
+    enabled: tab === "regspi",
+  });
+  const { data: ppeDocuments = [], refetch: refetchPpeDocuments } = useQuery({
+    queryKey: ["ppe-documents"],
+    queryFn: () => listPpeDocuments() as Promise<any[]>,
+    enabled: propertyFlow === "ppe" || propertyFlow === "semi-expendable",
+  });
+  const { data: ppeParForms = [], refetch: refetchPpeParForms } = useQuery({
+    queryKey: ["par-forms"],
+    queryFn: () => listParForms() as Promise<any[]>,
+    enabled: propertyFlow === "ppe" && tab === "par",
+  });
+  const semiExRows = useMemo(
+    () => [
+      ...rsmiRows,
+      ...getRegspiReissueRows(transactions, reportMonth, activeFundCluster, iarForms),
+      ...getRegspiAccountabilityRows(regspiEvents, reportMonth, activeFundCluster, transactions, iarForms),
+    ]
+      .filter((row) => row.inventoryClassification === "semi_expendable_property")
+      .map((row) => {
+        const linkedIcs = regspiIcsForms.find((form) =>
+          form.ris_id === row.risFormId &&
+          form.lines?.some((line) => line.item_id === row.itemId),
+        );
+        const linkedIcsLine = linkedIcs?.lines?.find((line) => line.item_id === row.itemId);
+        return {
+          ...row,
+          icsNo: row.icsNo || linkedIcs?.ics_no || row.risNo,
+          usefulLife: linkedIcsLine?.remarks?.trim() || "",
+          office: linkedIcs?.office || row.office,
+          officer: linkedIcs?.custodian_name || row.officer || "",
+        };
+      }),
+    [rsmiRows, transactions, reportMonth, activeFundCluster, iarForms, regspiIcsForms, regspiEvents],
   );
   const rpciRows = useMemo(
     () =>
@@ -685,8 +1051,8 @@ function FormsFlow() {
     [stockBalanceItems, transactions, rpciStartDate, rpciEndDate, rpciEntries, rpciFundCluster, iarForms],
   );
   const flowStats = useMemo(
-    () => getFlowStats(transactions, reportMonth, tab),
-    [transactions, reportMonth, tab],
+    () => getFlowStats(iarReceiptItems.length, risFormRecords, today.slice(0, 7), tab),
+    [iarReceiptItems.length, risFormRecords, today, tab],
   );
 
   async function refreshFlow() {
@@ -695,6 +1061,8 @@ function FormsFlow() {
       queryClient.invalidateQueries({ queryKey: ["transactions"] }),
       queryClient.invalidateQueries({ queryKey: ["transactions", "forms-flow"] }),
       queryClient.invalidateQueries({ queryKey: ["iar-forms"] }),
+      queryClient.invalidateQueries({ queryKey: ["iar-receipt-items", "forms-flow"] }),
+      queryClient.invalidateQueries({ queryKey: ["iar-line-remarks"] }),
     ]);
   }
 
@@ -708,6 +1076,19 @@ function FormsFlow() {
       && Number.isFinite(Number(line.unitCost || 0)) && Number(line.unitCost || 0) >= 0,
     );
     if (!iar.iarNo.trim()) return toast.error("IAR number is required.");
+    // Supplier and Invoice / DR No. identify the delivery being accepted, so the
+    // IAR cannot be posted without them.
+    const missingHeader = [
+      !iar.supplier.trim() ? "Supplier" : "",
+      !iar.invoiceNo.trim() ? "Invoice / DR No." : "",
+    ].filter(Boolean);
+    if (missingHeader.length) {
+      setIarValidationAttempted(true);
+      return toast.error(
+        `Complete the IAR header: ${missingHeader.join(" and ")} ${missingHeader.length > 1 ? "are" : "is"} required before posting.`,
+      );
+    }
+    setIarValidationAttempted(false);
     if (validLines.length === 0)
       return toast.error("Add at least one accepted item.");
     if (validLines.length !== attemptedLines.length)
@@ -715,9 +1096,15 @@ function FormsFlow() {
 
     postingIar.current = true;
     setSaving(true);
+    const postedIarNo = await reserveNextIarNumber(today);
+    if (!postedIarNo) {
+      postingIar.current = false;
+      setSaving(false);
+      return toast.error("Could not reserve the next IAR number. Try again.");
+    }
     try {
       await postIar({ data: {
-        iar_no: iar.iarNo, supplier: iar.supplier || null,
+        iar_no: postedIarNo, property_flow: propertyFlow, supplier: iar.supplier || null,
         invoice_no: iar.invoiceNo || null, accepted_by: iar.acceptedBy || null,
         created_by: user?.id, created_by_name: userName,
         form_data: {
@@ -745,7 +1132,7 @@ function FormsFlow() {
     } catch (error) {
       postingIar.current = false;
       if (isUniqueViolation(error as { code?: string; message?: string })) {
-        const nextIarNo = makeFormNumber("IAR", today);
+        const nextIarNo = (await getNextIarNumberFromHistory({ data: { date: today } })) || makeFormNumber("IAR", today);
         setIar({ ...iar, iarNo: nextIarNo });
         setSaving(false);
         return toast.error(
@@ -760,25 +1147,25 @@ function FormsFlow() {
     await rememberPersonnel("iar_accepted_by", iar.acceptedBy);
     setSaving(false);
     toast.success("IAR posted. Stock card receipts were added.");
+    setIarValidationAttempted(false);
     await refreshFlow();
     setFormsFundCluster(iar.fundCluster);
     setSelectedItemId(validLines[0]?.item_id || "");
     setIar({
       ...iar,
-      iarNo: makeFormNumber("IAR", today),
+      iarNo: (await getNextIarNumberFromHistory({ data: { date: today } })) || makeFormNumber("IAR", today),
       supplier: "",
       poNoDate: "",
       invoiceNo: "",
     });
     setIarLines(Array.from({ length: 4 }, blankLine));
-    setTab(propertyFlow === "supplies" ? "stock-card" : "iar");
+    setTab(propertyFlow === "semi-expendable" ? "iar" : "stock-card");
   }
 
   async function saveRis() {
     if (ris.verificationStatus === "verified") {
       const nextRisNo =
         (await getNextRisNumberFromHistory({ data: { date: today } })) ||
-        (await reserveNextRisNumber(today)) ||
         incrementRisNumber(ris.risNo, today);
       const verification = createVerificationIdentity();
       setRis((current) => ({
@@ -840,22 +1227,36 @@ function FormsFlow() {
         return toast.error("RIS can only issue items that were accepted through IAR and still have stock.");
       }
     }
+    const risInventoryCluster = resolveRisClusterFromLines(validLines, risItemClusters);
+    if (
+      risInventoryCluster &&
+      normalizeFundCluster(risInventoryCluster) !== normalizeFundCluster(risFundCluster)
+    ) {
+      return toast.error(
+        `Fund cluster must be "${risInventoryCluster}" to match the selected inventory items before issuing.`,
+      );
+    }
     for (const { item, quantity: requestedQuantity, available } of requestedByLot.values()) {
       if (Number(item.quantity) <= 0) {
-        return toast.error(`${item.name} is out of stock.`);
+        return toast.error(`${displayItemName(item.name)} is out of stock.`);
       }
       if (requestedQuantity > available) {
         return toast.error(
-          `${item.name} has only ${available} ${item.unit} available at selected price.`,
+          `${displayItemName(item.name)} has only ${available} ${item.unit} available at selected price.`,
         );
       }
     }
 
     setSaving(true);
     let risRecord: any;
+    const postedRisNo = await reserveNextRisNumber(today);
+    if (!postedRisNo) {
+      setSaving(false);
+      return toast.error("Could not reserve the next RIS number. Try again.");
+    }
     try {
       risRecord = await createRisForm({ data: {
-        ris_no: ris.risNo,
+        ris_no: postedRisNo,
         office: ris.office,
         purpose: ris.purpose || null,
         requested_by: ris.requestedBy || null,
@@ -868,6 +1269,7 @@ function FormsFlow() {
         verification_code: ris.verificationCode,
         document_version: 1,
         verification_status: "issued",
+        property_flow: propertyFlow,
         status: "pending",
         verification_published_at: new Date().toISOString(),
         created_by: user?.id,
@@ -909,10 +1311,11 @@ function FormsFlow() {
             staff_id: user?.id,
             staff_name: userName,
             source_form_type: "RIS",
+            property_flow: propertyFlow,
             source_form_id: risRecord.id,
             source_line_id: lot?.id || null,
             remarks: [
-            `RIS ${ris.risNo}`,
+            `RIS ${postedRisNo}`,
             `Fund Cluster: ${risFundCluster}`,
             `Office: ${ris.office}`,
             "Responsibility Center: 16 009 03 0001 07",
@@ -924,8 +1327,10 @@ function FormsFlow() {
           } });
           await createRisItem({ data: {
             ris_id: risRecord.id,
+            property_flow: propertyFlow,
             item_id: line.item_id,
             quantity: issuedQty,
+            unit_cost: Number(lot?.unit_cost ?? item?.acquisition_cost ?? 0),
             remarks: line.remarks || null,
             transaction_id: tx.id,
           } });
@@ -942,7 +1347,7 @@ function FormsFlow() {
 
     const accountabilityError = await createAccountabilityDocuments({
       risId: risRecord.id,
-      risNo: ris.risNo,
+      risNo: postedRisNo,
       office: ris.office,
       custodian: ris.receivedBy || ris.requestedBy || userName,
       userId: user?.id,
@@ -961,11 +1366,14 @@ function FormsFlow() {
       rememberPersonnel("ris_issued_by", ris.issuedBy),
       rememberPersonnel("ris_received_by", ris.receivedBy),
     ]);
+    await queryClient.invalidateQueries({ queryKey: ["ris-forms", "semi-expendable"] });
+    await queryClient.invalidateQueries({ queryKey: ["risForms", "history"] });
     const nextRisNo =
-      (await reserveNextRisNumber(today)) || incrementRisNumber(ris.risNo, today);
+      (await getNextRisNumberFromHistory({ data: { date: today } })) || incrementRisNumber(postedRisNo, today);
     const nextVerification = createVerificationIdentity();
     setSaving(false);
     toast.success(`RIS issued. Next RIS No.: ${nextRisNo}`);
+    setSavedRisId(risRecord.id);
     refreshFlow();
     setRis({
       ...ris,
@@ -984,7 +1392,57 @@ function FormsFlow() {
     });
     setRisLines([blankLine()]);
     setRisValidationAttempted(false);
-    setTab("ris");
+  }
+
+  async function saveIcs() {
+    setIcsValidationAttempted(true);
+    if (!ics.icsNo.trim()) return toast.error("ICS number is required.");
+    const validLines = icsLines.filter((line) => line.item_id && Number(line.quantity) > 0);
+    if (validLines.length === 0) return toast.error("Add at least one item to the ICS.");
+    if (validLines.length !== icsLines.length) {
+      const startedButEmpty = icsLines.filter((line) => line.item_id || line.quantity.trim() || line.unitCost.trim());
+      if (startedButEmpty.length > validLines.length) {
+        return toast.error("Complete each started item row with an item and positive quantity.");
+      }
+    }
+    setSaving(true);
+    const savedIcsNo = ics.icsNo;
+    try {
+      const icsRecord = await createIcsForm({ data: {
+        ics_no: ics.icsNo,
+        ris_id: savedRisId || null,
+        custodian_name: ics.custodianName || null,
+        office: ics.office || null,
+        created_by: user?.id,
+        created_by_name: userName,
+        property_flow: propertyFlow,
+      } });
+      for (const line of validLines) {
+        await createIcsItem({ data: {
+          ics_id: icsRecord.id,
+          item_id: line.item_id,
+          quantity: Number(line.quantity),
+          unit_cost: Number(line.unitCost || 0),
+          remarks: line.remarks || null,
+        } });
+      }
+    } catch (error) {
+      setSaving(false);
+      if (isUniqueViolation(error as { code?: string; message?: string })) {
+        const nextIcsNo = await reserveNextIcsNumber(today) || incrementIcsNumber(savedIcsNo, today);
+        setIcs((current) => ({ ...current, icsNo: nextIcsNo }));
+        return toast.error(
+          `ICS No. ${ics.icsNo} already exists. I prepared ${nextIcsNo}; try saving again.`,
+        );
+      }
+      return toast.error(errorMessage(error));
+    }
+    setSaving(false);
+    const nextIcsNo = await reserveNextIcsNumber(today) || incrementIcsNumber(savedIcsNo, today);
+    setIcs((current) => ({ ...current, icsNo: nextIcsNo }));
+    toast.success(`ICS ${savedIcsNo} saved. Next ICS No.: ${nextIcsNo}`);
+    setIcsValidationAttempted(false);
+    await refreshFlow();
   }
 
   async function resetActiveForm() {
@@ -993,7 +1451,7 @@ function FormsFlow() {
     if (tab === "iar") {
       setFormsFundCluster(FORM_DEFAULTS.fundCluster);
       setIar({
-        iarNo: makeFormNumber("IAR", today),
+        iarNo: (await getNextIarNumberFromHistory({ data: { date: today } })) || makeFormNumber("IAR", today),
         entityName: FORM_DEFAULTS.entityName,
         fundCluster: FORM_DEFAULTS.fundCluster,
         supplier: "",
@@ -1014,7 +1472,7 @@ function FormsFlow() {
       setLoadedRisId("");
       const verification = createVerificationIdentity();
       const nextRisNo =
-        (await reserveNextRisNumber(today)) || makeFormNumber("RIS", today);
+        (await getNextRisNumberFromHistory({ data: { date: today } })) || makeFormNumber("RIS", today);
       setRis({
         risNo: nextRisNo,
         office: "",
@@ -1039,15 +1497,29 @@ function FormsFlow() {
       });
       setRisLines([blankLine()]);
       setRisValidationAttempted(false);
+    } else if (tab === "ics") {
+      const nextIcsNo = await reserveNextIcsNumber(today) || incrementIcsNumber(ics.icsNo, today);
+      setIcs({
+        icsNo: nextIcsNo,
+        risNo: "",
+        office: FORM_DEFAULTS.issuedBy,
+        custodianName: FORM_DEFAULTS.custodian,
+        receivedFrom: FORM_DEFAULTS.custodian,
+        receivedFromDesignation: "Sr. TESDS / Supply Officer",
+        receivedBy: FORM_DEFAULTS.receivedBy,
+        receivedByDesignation: FORM_DEFAULTS.receivedDesignation,
+        receiveDate: today,
+      });
+      setIcsLines(Array.from({ length: 3 }, (_, i) => ({
+        id: createId(),
+        item_id: i === 0 && selectedItemId ? selectedItemId : "",
+        quantity: "",
+        unitCost: i === 0 && selectedItem?.acquisition_cost ? String(Number(selectedItem.acquisition_cost)) : "",
+        remarks: "",
+        productDescription: i === 0 ? selectedItem?.description || "" : "",
+      })));
+      setIcsValidationAttempted(false);
     }
-  }
-
-  function saveActiveStage() {
-    if (tab === "iar") return saveIar();
-    if (tab === "ris") return saveRis();
-    toast.info(
-      `${activeStageLabel(tab)} is generated from saved transactions.`,
-    );
   }
 
   function printActiveForm() {
@@ -1079,51 +1551,6 @@ function FormsFlow() {
       <PageHeader
         title="Forms Flow"
         subtitle="Manage forms by inventory and property classification"
-        actions={
-          <>
-            <button
-              onClick={printActiveForm}
-              className="flow-header-btn"
-            >
-              <Printer className="h-4 w-4" /> Print Form
-            </button>
-            <button
-              onClick={resetActiveForm}
-              disabled={
-                tab === "stock-card" ||
-                tab === "rsmi" ||
-                tab === "rpci"
-              }
-              className="flow-header-btn"
-            >
-              <X className="h-4 w-4" /> Cancel
-            </button>
-            <button
-              onClick={saveActiveStage}
-              disabled={
-                !canWrite || saving || tab === "stock-card" || tab === "rsmi" || tab === "rpci"
-              }
-              className="flow-header-primary"
-            >
-              {tab === "ris" ? (
-                <Send className="h-4 w-4" />
-              ) : (
-                <Save className="h-4 w-4" />
-              )}
-              {saving
-                ? "Saving..."
-                : tab === "ris"
-                  ? ris.verificationStatus === "verified"
-                    ? "RIS Verified"
-                    : ris.verificationStatus === "issued"
-                      ? "Verify RIS"
-                      : "Issue RIS"
-                  : tab === "iar"
-                    ? "Post IAR"
-                    : "Generated"}
-            </button>
-          </>
-        }
       />
 
       <div className="space-y-4 p-4 sm:p-6 lg:p-8">
@@ -1137,21 +1564,25 @@ function FormsFlow() {
         />
 
         {propertyFlow === "supplies" ? (
-          <WorkflowStepper active={tab} onChange={setTab} />
+          <WorkflowStepper active={tab} onChange={setTab} permittedForms={effectivePermittedForms} canWrite={hasAnyWrite} />
         ) : (
           <FoundationStepper
             propertyFlow={propertyFlow}
-            active={tab === "ris" ? "ris" : "iar"}
+            active={tab}
             onChange={setTab}
+            permittedForms={effectivePermittedForms}
+            canWrite={hasAnyWrite}
           />
         )}
 
         <div
-          className={`flex flex-col gap-3 lg:flex-row lg:items-center ${
-            viewMode === "split" ? "lg:justify-between" : "lg:justify-start"
+          className={`flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between ${
+            viewMode === "split"
+              ? "xl:grid xl:grid-cols-[minmax(430px,0.85fr)_minmax(560px,1.15fr)] xl:items-center xl:gap-4"
+              : ""
           }`}
         >
-          <div className="grid grid-cols-2 overflow-hidden rounded-md border border-border bg-card p-1 sm:inline-flex">
+          <div className="grid h-10 grid-cols-2 overflow-hidden rounded-md border border-border bg-card p-1 sm:inline-flex xl:col-start-1 xl:row-start-1 xl:justify-self-start">
             {[
               { value: "preview", label: "Form Preview", icon: FileText },
               { value: "split", label: "Split View", icon: LayoutPanelLeft },
@@ -1161,7 +1592,7 @@ function FormsFlow() {
                 <button
                   key={option.value}
                   onClick={() => setViewMode(option.value as ViewMode)}
-                  className={`flex items-center justify-center gap-2 rounded px-3 py-2 text-sm font-medium ${
+                  className={`flex h-full items-center justify-center gap-2 rounded px-3 text-sm font-medium ${
                     viewMode === option.value
                       ? "bg-primary text-primary-foreground"
                       : "text-muted-foreground hover:bg-accent hover:text-accent-foreground"
@@ -1174,13 +1605,38 @@ function FormsFlow() {
             })}
           </div>
 
-          <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
-            <div className="grid grid-cols-2 overflow-hidden rounded-md border border-border bg-card p-1 sm:inline-flex">
+          <div className="flex flex-1 flex-wrap items-center justify-center gap-2 lg:justify-between xl:col-start-2 xl:row-start-1">
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={printActiveForm}
+                className="flow-header-btn h-10"
+              >
+                <Printer className="h-4 w-4" /> Print Form
+              </button>
+              <button
+                type="button"
+                onClick={resetActiveForm}
+                disabled={
+                  tab === "stock-card" ||
+                  tab === "rsmi" ||
+                  tab === "rpci" ||
+                  tab === "rspi" ||
+                  tab === "regspi" ||
+                  isPpeDocumentTab(tab)
+                }
+                className="flow-header-btn h-10"
+              >
+                <X className="h-4 w-4" /> Cancel
+              </button>
+            </div>
+
+            <div className="grid h-10 grid-cols-2 overflow-hidden rounded-md border border-border bg-card p-1 sm:inline-flex">
               {(["portrait", "landscape"] as Orientation[]).map((option) => (
                 <button
                   key={option}
                   onClick={() => setOrientation(option)}
-                  className={`rounded px-3 py-2 text-sm font-medium capitalize ${
+                  className={`h-full rounded px-3 text-sm font-medium capitalize ${
                     orientation === option
                       ? "bg-primary text-primary-foreground"
                       : "text-muted-foreground hover:bg-accent hover:text-accent-foreground"
@@ -1190,9 +1646,9 @@ function FormsFlow() {
                 </button>
               ))}
             </div>
-            <div className="inline-flex items-center gap-1 rounded-md border border-border bg-card p-1">
+            <div className="inline-flex h-10 items-center gap-1 rounded-md border border-border bg-card p-1">
               <button
-                className="flow-icon"
+                className="flow-icon h-full aspect-square"
                 title="Zoom out"
                 onClick={() =>
                   setZoom(Math.max(0.6, Number((zoom - 0.1).toFixed(1))))
@@ -1200,11 +1656,11 @@ function FormsFlow() {
               >
                 <ZoomOut className="h-4 w-4" />
               </button>
-              <span className="w-12 text-center text-xs font-semibold tabular-nums">
+              <span className="w-12 text-center text-sm font-semibold tabular-nums">
                 {Math.round(zoom * 100)}%
               </span>
               <button
-                className="flow-icon"
+                className="flow-icon h-full aspect-square"
                 title="Zoom in"
                 onClick={() =>
                   setZoom(Math.min(1.4, Number((zoom + 0.1).toFixed(1))))
@@ -1213,7 +1669,7 @@ function FormsFlow() {
                 <ZoomIn className="h-4 w-4" />
               </button>
               <button
-                className="rounded px-2 py-1 text-xs font-semibold text-muted-foreground hover:bg-accent"
+                className="h-full rounded px-2 text-sm font-semibold text-muted-foreground hover:bg-accent"
                 onClick={() => setZoom(1)}
               >
                 Reset
@@ -1230,21 +1686,40 @@ function FormsFlow() {
           }
         >
           <main className="min-w-0">
-            <div
-              className={
-                viewMode === "split"
-                  ? "grid gap-4 xl:grid-cols-[minmax(430px,0.85fr)_minmax(560px,1.15fr)]"
-                  : ""
-              }
-            >
-              {viewMode === "split" && (
+            {activeFormKey && !accessLoaded && !developerMode ? <div className="rounded-lg border border-border bg-card p-8 text-sm text-muted-foreground">Checking form access…</div>
+              : activeFormKey && !effectivePermittedForms.includes(activeFormKey) ? <div className="rounded-lg border border-border bg-card p-8 text-sm text-muted-foreground">No forms assigned to this role in this section.</div>
+              : <>
+            {isPpeDocumentTab(tab) && (propertyFlow === "ppe" || (propertyFlow === "semi-expendable" && ["splc", "itr", "iirup", "rlsddp", "rrpe", "rpcsp"].includes(tab))) ? (
+              <PpeDocumentFlow
+                key={tab}
+                type={tab}
+                propertyFlow={propertyFlow}
+                orientation={orientation}
+                zoom={zoom}
+                items={items}
+                movements={transactions}
+                iarForms={iarForms}
+                fundClusterOptions={iarFundClusterOptions.length ? iarFundClusterOptions : undefined}
+                documents={ppeDocuments}
+                parForms={ppeParForms}
+                canWrite={canWrite}
+                userId={user?.id}
+                userName={userName}
+                onRefresh={() => {
+                  void refetchPpeDocuments();
+                  void refetchPpeParForms();
+                  void refreshFlow();
+                }}
+              />
+            ) : viewMode === "split" && tab === "rsmi" ? (
+              <div className="flex flex-col gap-4">
                 <EntryPanel
                   tab={tab}
                   inventoryItems={pickerItems}
                   risItems={acceptedStockItems}
                   stockCardItems={stockCardItems}
-                  canWrite={canWrite && !(tab === "ris" && Boolean(loadedRisId))}
-                  savedRisLoaded={tab === "ris" && Boolean(loadedRisId)}
+                  canWrite={canWrite}
+                  savedRisLoaded={false}
                   saving={saving}
                   iar={iar}
                   setIar={setIarAndFundCluster}
@@ -1268,71 +1743,226 @@ function FormsFlow() {
                   onClearIar={() => {
                     setIar((current) => ({ ...current, supplier: "" }));
                     setIarLines(Array.from({ length: 4 }, blankLine));
+                    setIarValidationAttempted(false);
                   }}
                   onSaveIar={saveIar}
                   onSaveRis={saveRis}
                   risValidationAttempted={risValidationAttempted}
+                  iarValidationAttempted={iarValidationAttempted}
+                  risRemarksByItem={risRemarksByItem}
                   personnelOptions={personnelOptions}
+                  ics={ics}
+                  setIcs={setIcs}
+                  icsLines={icsLines}
+                  setIcsLines={setIcsLines}
+                  icsFundCluster={icsFundCluster}
+                  setIcsFundCluster={setFormsFundCluster}
+                  icsValidationAttempted={icsValidationAttempted}
+                  setIcsValidationAttempted={setIcsValidationAttempted}
+                  saveIcs={saveIcs}
+                  today={today}
+                  propertyFlow={propertyFlow}
+                  risDropdownOpen={risDropdownOpen}
+                  setRisDropdownOpen={setRisDropdownOpen}
+                  risOptions={risOptions}
+                  handleRisSelect={handleRisSelect}
+                  isFetchingSemiExRis={isFetchingSemiExRis}
+                  refetchSemiExRis={refetchSemiExRis}
                 />
-              )}
-
-              <div ref={formPreviewRef} className="scroll-mt-4">
-                <PaperPreview
-                  tab={tab}
-                  orientation={orientation}
-                  zoom={zoom}
-                  editable
-                  inventoryItems={pickerItems}
-                  risItems={acceptedStockItems}
-                  stockCardItems={stockCardItems}
-                  iar={iar}
-                  setIar={setIarAndFundCluster}
-                  iarLines={iarLines}
-                  setIarLines={setIarLines}
-                  ris={ris}
-                  setRis={setRis}
-                  risLines={risLines}
-                  setRisLines={setRisLines}
-                  selectedItem={selectedItem}
-                  stockCardFundCluster={stockCardFundCluster}
-                  setStockCardFundCluster={setFormsFundCluster}
-                  risFundCluster={risFundCluster}
-                  setRisFundCluster={setFormsFundCluster}
-                  selectedItemId={selectedItemId}
-                  setSelectedItemId={setSelectedItemId}
-                  stockRows={stockRows}
-                  reportMonth={reportMonth}
-                  setReportMonth={setReportMonth}
-                  rsmiRows={rsmiRows}
-                  rpciStartDate={rpciStartDate}
-                  setRpciStartDate={setRpciStartDate}
-                  rpciEndDate={rpciEndDate}
-                  setRpciEndDate={setRpciEndDate}
-                  rsmiFundCluster={rsmiFundCluster}
-                  setRsmiFundCluster={setFormsFundCluster}
-                  rsmiFundClusterOptions={iarFundClusterOptions.length ? iarFundClusterOptions : undefined}
-                  rpciFundCluster={rpciFundCluster}
-                  setRpciFundCluster={setFormsFundCluster}
-                  rpciRows={rpciRows}
-                  rpciEntries={rpciEntries}
-                  setRpciEntries={setRpciEntries}
-                  personnelOptions={personnelOptions}
-                />
+                <div ref={formPreviewRef} className="scroll-mt-4">
+                  <PaperPreview
+                    tab={tab}
+                    orientation={orientation}
+                    zoom={zoom}
+                    editable
+                    inventoryItems={pickerItems}
+                    risItems={acceptedStockItems}
+                    stockCardItems={stockCardItems}
+                    iar={iar}
+                    setIar={setIarAndFundCluster}
+                    iarLines={iarLines}
+                    setIarLines={setIarLines}
+                    ris={ris}
+                    setRis={setRis}
+                    risLines={risLines}
+                    setRisLines={setRisLines}
+                    selectedItem={selectedItem}
+                    stockCardFundCluster={stockCardFundCluster}
+                    setStockCardFundCluster={setFormsFundCluster}
+                    risFundCluster={risFundCluster}
+                    setRisFundCluster={setRisFundCluster}
+                    selectedItemId={selectedItemId}
+                    setSelectedItemId={setSelectedItemId}
+                    stockRows={stockRows}
+                    reportMonth={reportMonth}
+                    setReportMonth={setReportMonth}
+                    rsmiRows={rsmiRows}
+                    semiExRows={semiExRows}
+                    rpciStartDate={rpciStartDate}
+                    setRpciStartDate={setRpciStartDate}
+                    rpciEndDate={rpciEndDate}
+                    setRpciEndDate={setRpciEndDate}
+                    rsmiFundCluster={rsmiFundCluster}
+                    setRsmiFundCluster={setFormsFundCluster}
+                    rsmiFundClusterOptions={iarFundClusterOptions.length ? iarFundClusterOptions : undefined}
+                    rpciFundCluster={rpciFundCluster}
+                    setRpciFundCluster={setFormsFundCluster}
+                    rpciRows={rpciRows}
+                    rpciEntries={rpciEntries}
+                    setRpciEntries={setRpciEntries}
+                    personnelOptions={personnelOptions}
+                    ics={ics}
+                    setIcs={setIcs}
+                    icsLines={icsLines}
+                    setIcsLines={setIcsLines}
+                    icsFundCluster={icsFundCluster}
+                    setIcsFundCluster={setFormsFundCluster}
+                    today={today}
+                    propertyFlow={propertyFlow}
+                  />
+                </div>
               </div>
-            </div>
+            ) : (
+              <div
+                className={
+                  viewMode === "split"
+                    ? "grid gap-4 xl:grid-cols-[minmax(430px,0.85fr)_minmax(560px,1.15fr)]"
+                    : ""
+                }
+              >
+                {viewMode === "split" && (
+                  <EntryPanel
+                    tab={tab}
+                    inventoryItems={pickerItems}
+                    risItems={acceptedStockItems}
+                    stockCardItems={stockCardItems}
+                    canWrite={canWrite && !(tab === "ris" && Boolean(loadedRisId))}
+                    savedRisLoaded={tab === "ris" && Boolean(loadedRisId)}
+                    saving={saving}
+                    iar={iar}
+                    setIar={setIarAndFundCluster}
+                    iarLines={iarLines}
+                    setIarLines={setIarLines}
+                    ris={ris}
+                    setRis={setRis}
+                    risLines={risLines}
+                    setRisLines={setRisLines}
+                    selectedItemId={selectedItemId}
+                    setSelectedItemId={setSelectedItemId}
+                    reportMonth={reportMonth}
+                    setReportMonth={setReportMonth}
+                    rpciStartDate={rpciStartDate}
+                    setRpciStartDate={setRpciStartDate}
+                    rpciEndDate={rpciEndDate}
+                    setRpciEndDate={setRpciEndDate}
+                    rsmiFundCluster={rsmiFundCluster}
+                    setRsmiFundCluster={setFormsFundCluster}
+                    rsmiFundClusterOptions={iarFundClusterOptions.length ? iarFundClusterOptions : undefined}
+                    onClearIar={() => {
+                      setIar((current) => ({ ...current, supplier: "" }));
+                      setIarLines(Array.from({ length: 4 }, blankLine));
+                      setIarValidationAttempted(false);
+                    }}
+                    onSaveIar={saveIar}
+                    onSaveRis={saveRis}
+                    risValidationAttempted={risValidationAttempted}
+                    iarValidationAttempted={iarValidationAttempted}
+                    risRemarksByItem={risRemarksByItem}
+                    personnelOptions={personnelOptions}
+                    ics={ics}
+                    setIcs={setIcs}
+                    icsLines={icsLines}
+                    setIcsLines={setIcsLines}
+                    icsFundCluster={icsFundCluster}
+                    setIcsFundCluster={setFormsFundCluster}
+                    icsValidationAttempted={icsValidationAttempted}
+                    setIcsValidationAttempted={setIcsValidationAttempted}
+                    saveIcs={saveIcs}
+                    today={today}
+                    propertyFlow={propertyFlow}
+                    risDropdownOpen={risDropdownOpen}
+                    setRisDropdownOpen={setRisDropdownOpen}
+                    risOptions={risOptions}
+                    handleRisSelect={handleRisSelect}
+                    isFetchingSemiExRis={isFetchingSemiExRis}
+                    refetchSemiExRis={refetchSemiExRis}
+                  />
+                )}
+
+                <div ref={formPreviewRef} className="scroll-mt-4">
+                  <PaperPreview
+                    tab={tab}
+                    orientation={orientation}
+                    zoom={zoom}
+                    editable
+                    inventoryItems={pickerItems}
+                    risItems={acceptedStockItems}
+                    stockCardItems={stockCardItems}
+                    iar={iar}
+                    setIar={setIarAndFundCluster}
+                    iarLines={iarLines}
+                    setIarLines={setIarLines}
+                    ris={ris}
+                    setRis={setRis}
+                    risLines={risLines}
+                    setRisLines={setRisLines}
+                    selectedItem={selectedItem}
+                    stockCardFundCluster={stockCardFundCluster}
+                    setStockCardFundCluster={setFormsFundCluster}
+                    risFundCluster={risFundCluster}
+                    setRisFundCluster={setRisFundCluster}
+                    selectedItemId={selectedItemId}
+                    setSelectedItemId={setSelectedItemId}
+                    stockRows={stockRows}
+                    reportMonth={reportMonth}
+                    setReportMonth={setReportMonth}
+                    rsmiRows={rsmiRows}
+                    semiExRows={semiExRows}
+                    rpciStartDate={rpciStartDate}
+                    setRpciStartDate={setRpciStartDate}
+                    rpciEndDate={rpciEndDate}
+                    setRpciEndDate={setRpciEndDate}
+                    rsmiFundCluster={rsmiFundCluster}
+                    setRsmiFundCluster={setFormsFundCluster}
+                    rsmiFundClusterOptions={iarFundClusterOptions.length ? iarFundClusterOptions : undefined}
+                    rpciFundCluster={rpciFundCluster}
+                    setRpciFundCluster={setFormsFundCluster}
+                    rpciRows={rpciRows}
+                    rpciEntries={rpciEntries}
+                    setRpciEntries={setRpciEntries}
+                    personnelOptions={personnelOptions}
+                    ics={ics}
+                    setIcs={setIcs}
+                    icsLines={icsLines}
+                    setIcsLines={setIcsLines}
+                    icsFundCluster={icsFundCluster}
+                    setIcsFundCluster={setFormsFundCluster}
+                    today={today}
+                    propertyFlow={propertyFlow}
+                  />
+                </div>
+              </div>
+            )}
+              </>}
           </main>
 
           <FlowSupportPanel
             placement={viewMode === "split" ? "bottom" : "side"}
             stats={flowStats}
             inventoryItems={flowItems}
-            transactions={transactions}
+            iarReceiptItems={iarReceiptItems}
+            isLoadingIarReceiptItems={isLoadingIarReceiptItems}
+            iarReceiptItemsError={iarReceiptItemsError ? errorMessage(iarReceiptItemsError) : undefined}
+            risFormRecords={risFormRecords}
+            isLoadingRisFormRecords={isLoadingRisFormRecords}
+            risFormRecordsError={risFormRecordsError ? errorMessage(risFormRecordsError) : undefined}
             reportMonth={reportMonth}
             onSelectIarReceipt={loadIarReceipt}
             loadingIarReceiptId={loadingIarReceiptId}
             onSelectRisIssue={loadRisIssue}
             loadingRisIssueId={loadingRisIssueId}
             onBackup={createFormsFlowBackup}
+            canBackup={isAdmin}
           />
         </div>
       </div>
@@ -1428,94 +2058,158 @@ function PropertyFlowSwitcher({
   );
 }
 
+const TAB_ICONS: Record<string, any> = {
+  iar: PackageCheck,
+  "stock-card": FileSpreadsheet,
+  splc: FileSpreadsheet,
+  ris: Send,
+  ics: FileCheck2,
+  itr: Send,
+  rspi: FileSpreadsheet,
+  regspi: FileSpreadsheet,
+  iirup: FileText,
+  rlsddp: FileText,
+  rrpe: FileCheck2,
+  rpcsp: FileSpreadsheet,
+  "ppe-ledger": FileSpreadsheet,
+  par: FileCheck2,
+  ptr: Send,
+  rpcppe: FileSpreadsheet,
+};
+
+const TAB_DETAILS: Record<string, string> = {
+  iar: "Inspection and acceptance",
+  "stock-card": "Property card",
+  splc: "Semi-expendable property ledger card",
+  ris: "Property issuance request",
+  ics: "Inventory Custodian Slip",
+  itr: "Inventory Transfer Report",
+  rspi: "Registry of Semi-Expendable Property Issued",
+  regspi: "Registry of Semi-Expendable Property",
+  iirup: "Unserviceable property report",
+  rlsddp: "Lost/damaged property report",
+  rrpe: "Return/receipt of property",
+  rpcsp: "Physical count of semi-expendable property",
+  "ppe-ledger": "PPE ledger card",
+  par: "Property acknowledgment receipt",
+  ptr: "Property transfer report",
+  rpcppe: "Physical count report",
+};
+
+const FORM_KEY_BY_TAB: Record<string, string> = {
+  "supplies_iar": "iar",
+  "supplies_stock_card": "stock-card",
+  "supplies_ris": "ris",
+  "supplies_rsmi": "rsmi",
+  "supplies_rpci": "rpci",
+  "semi_iar": "iar",
+  "semi_splc": "splc",
+  "semi_spc": "stock-card",
+  "semi_ris": "ris",
+  "semi_ics": "ics",
+  "semi_itr": "itr",
+  "semi_rspi": "rspi",
+  "semi_regspi": "regspi",
+  "semi_iirup": "iirup",
+  "semi_rlsddp": "rlsddp",
+  "semi_rrpe": "rrpe",
+  "semi_rpcsp": "rpcsp",
+  "ppe_iar": "iar",
+  "ppe_ppelc": "ppe-ledger",
+  "ppe_pc": "stock-card",
+  "ppe_ris": "ris",
+  "ppe_par": "par",
+  "ppe_ptr": "ptr",
+  "ppe_rpcppe": "rpcppe",
+  "ppe_iirup": "iirup",
+  "ppe_rlsddp": "rlsddp",
+  "ppe_rrpe": "rrpe",
+};
+
 function FoundationStepper({
   propertyFlow,
   active,
   onChange,
+  permittedForms,
+  canWrite,
 }: {
   propertyFlow: Exclude<PropertyFlow, "supplies">;
-  active: "iar" | "ris";
+  active: FlowTab;
   onChange: (tab: FlowTab) => void;
+  permittedForms: string[];
+  canWrite: boolean;
 }) {
   const isSemiExpendable = propertyFlow === "semi-expendable";
   const title = isSemiExpendable
     ? "Semi-Expendable Property"
     : "Property, Plant & Equipment";
-  const stages = isSemiExpendable
-    ? [
-        { label: "IAR", detail: "Inspection and acceptance", tab: "iar" as const },
-        { label: "Semi-Expendable Property Card", detail: "Individual property ledger" },
-        { label: "RIS", detail: "Property issuance request", tab: "ris" as const },
-        { label: "ICS", detail: "Inventory Custodian Slip" },
-        { label: "Registry & Reports", detail: "Semi-expendable monitoring" },
-      ]
-    : [
-        { label: "IAR", detail: "Inspection and acceptance", tab: "iar" as const },
-        { label: "Property Card", detail: "Individual property ledger" },
-        { label: "RIS", detail: "Property issuance request", tab: "ris" as const },
-        { label: "PAR", detail: "Property Acknowledgment Receipt" },
-        { label: "RCPPE", detail: "Annual physical count report" },
-      ];
+  const section = isSemiExpendable ? "Semi-Expendable Property" : "PPE";
+  const stageDefs = FORM_DEFINITIONS.filter((def) => def.section === section).sort((a, b) => a.sortOrder - b.sortOrder);
+
+  interface StageDef {
+    label: string;
+    detail: string;
+    tab: FlowTab | undefined;
+    icon: any;
+  }
+
+  const stages: StageDef[] = stageDefs.map((def): StageDef => {
+    const tab = FORM_KEY_BY_TAB[def.formKey] as FlowTab | undefined;
+    return {
+      label: def.label,
+      detail: TAB_DETAILS[tab ?? ""] ?? "",
+      tab,
+      icon: TAB_ICONS[tab ?? ""],
+    };
+  });
+  // Reverse lookup: tab -> form key, scoped to the current property flow.
+  const formKeys: Partial<Record<FlowTab, string>> = {};
+  for (const def of stageDefs) {
+    const tab = FORM_KEY_BY_TAB[def.formKey];
+    if (tab) formKeys[tab as FlowTab] = def.formKey;
+  }
+  const visibleStages = stages.filter((stage) => {
+    if (!stage.tab) return canWrite;
+    const key = formKeys[stage.tab];
+    // Staff/admin (canWrite) can always open a stage; otherwise the form key
+    // must be in the user's permitted form set.
+    return key ? permittedForms.includes(key) : canWrite;
+  });
 
   return (
-    <section className="overflow-hidden rounded-xl border border-border bg-card shadow-sm">
-      <div className="border-b border-border bg-muted/35 px-4 py-3 sm:px-5">
-        <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-          <div>
-            <h2 className="text-sm font-semibold">{title} Flow</h2>
-            <p className="mt-0.5 text-xs text-muted-foreground">
-              IAR and RIS are active. Remaining documents are prepared for future development.
-            </p>
-          </div>
-          <span className="w-fit rounded-full border border-amber-300 bg-amber-50 px-3 py-1 text-xs font-semibold text-amber-800">
-            2 active forms
-          </span>
-        </div>
-      </div>
-
-      <div className="p-2">
-        <div className="grid gap-2 lg:grid-cols-5">
-          {stages.map((stage, index) => {
-            const enabled = Boolean(stage.tab);
-            const isActive = stage.tab === active;
-            return (
+    <section className="rounded-xl border border-border bg-card p-2 shadow-sm">
+      <div className={`grid gap-2 ${propertyFlow === "ppe" ? "md:grid-cols-5 xl:grid-cols-10" : "lg:grid-cols-6"}`}>
+        {visibleStages.map((stage) => {
+          const Icon = stage.icon;
+          const isActive = stage.tab === active;
+          const enabled = Boolean(stage.tab);
+          return (
             <button
               key={stage.label}
               type="button"
               disabled={!enabled}
               onClick={() => stage.tab && onChange(stage.tab)}
-              className={`relative rounded-lg border p-3 text-left transition-colors ${
+              className={`flex min-w-0 items-center gap-3 rounded-md px-3 py-3 text-left ${
                 isActive
-                  ? "border-primary bg-primary text-primary-foreground"
-                  : enabled
-                    ? "border-border bg-background hover:bg-accent"
-                    : "cursor-not-allowed border-dashed border-border bg-muted/30 opacity-65"
+                  ? "bg-primary text-primary-foreground shadow-sm"
+                  : "hover:bg-accent"
               }`}
             >
-              <span className={`mb-2 grid h-7 w-7 place-items-center rounded-full text-xs font-bold ${
-                isActive ? "bg-white/15" : "bg-muted text-foreground"
-              }`}>
-                {index + 1}
+              {Icon && (
+                <span
+                  className={`grid h-8 w-8 shrink-0 place-items-center rounded-md ${
+                    isActive ? "bg-white/15" : "bg-muted text-foreground"
+                  }`}
+                >
+                  <Icon className="h-4 w-4" />
+                </span>
+              )}
+              <span className="min-w-0">
+                <span className="block text-sm font-semibold">{stage.label}</span>
               </span>
-              <h3 className="text-sm font-semibold">{stage.label}</h3>
-              <p className={`mt-1 text-xs leading-5 ${
-                isActive ? "text-primary-foreground/75" : "text-muted-foreground"
-              }`}>
-                {stage.detail}
-              </p>
-              {!enabled && (
-                <span className="mt-2 inline-block text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
-                  Coming next
-                </span>
-              )}
-              {index < stages.length - 1 && (
-                <span className="absolute -right-2.5 top-1/2 z-10 hidden h-5 w-5 place-items-center rounded-full border border-border bg-card text-xs text-muted-foreground lg:grid">
-                  →
-                </span>
-              )}
             </button>
-          )})}
-        </div>
+          );
+        })}
       </div>
     </section>
   );
@@ -1524,9 +2218,13 @@ function FoundationStepper({
 function WorkflowStepper({
   active,
   onChange,
+  permittedForms,
+  canWrite,
 }: {
   active: FlowTab;
   onChange: (tab: FlowTab) => void;
+  permittedForms: string[];
+  canWrite: boolean;
 }) {
   const steps: { value: FlowTab; label: string; detail: string; icon: any }[] =
     [
@@ -1559,7 +2257,10 @@ function WorkflowStepper({
 
   return (
     <div className="grid gap-2 rounded-lg border border-border bg-card p-2 md:grid-cols-5">
-      {steps.map((step) => {
+      {steps.filter((step) => {
+        const key = ({ iar: "supplies_iar", "stock-card": "supplies_stock_card", ris: "supplies_ris", rsmi: "supplies_rsmi", rpci: "supplies_rpci" } as Partial<Record<FlowTab, string>>)[step.value];
+        return key ? permittedForms.includes(key) : canWrite;
+      }).map((step) => {
         const Icon = step.icon;
         const isActive = active === step.value;
         return (
@@ -1579,11 +2280,6 @@ function WorkflowStepper({
             </span>
             <span className="min-w-0">
               <span className="block text-sm font-semibold">{step.label}</span>
-              <span
-                className={`block truncate text-xs ${isActive ? "text-primary-foreground/75" : "text-muted-foreground"}`}
-              >
-                {step.detail}
-              </span>
             </span>
           </button>
         );
@@ -1623,7 +2319,26 @@ function EntryPanel({
   onSaveIar,
   onSaveRis,
   risValidationAttempted,
+  iarValidationAttempted,
+  risRemarksByItem,
   personnelOptions,
+  ics,
+  setIcs,
+  icsLines,
+  setIcsLines,
+  icsFundCluster,
+  setIcsFundCluster,
+  icsValidationAttempted,
+  setIcsValidationAttempted,
+  saveIcs,
+  today,
+  propertyFlow,
+  risDropdownOpen,
+  setRisDropdownOpen,
+  risOptions,
+  handleRisSelect,
+  isFetchingSemiExRis,
+  refetchSemiExRis,
 }: {
   tab: FlowTab;
   inventoryItems: Item[];
@@ -1638,8 +2353,20 @@ function EntryPanel({
   setIarLines: (lines: Line[]) => void;
   ris: RisState;
   setRis: (state: RisState) => void;
+  risDropdownOpen: boolean;
+  setRisDropdownOpen: (open: boolean) => void;
+  risOptions: Array<{ id: string; risNo: string }>;
+  handleRisSelect: (risNo: string, risId: string) => void;
+  isFetchingSemiExRis: boolean;
+  refetchSemiExRis: () => Promise<unknown>;
   risLines: Line[];
   setRisLines: (lines: Line[]) => void;
+  ics: IcsState;
+  setIcs: (state: IcsState) => void;
+  icsLines: Line[];
+  setIcsLines: (lines: Line[]) => void;
+  icsFundCluster: string;
+  setIcsFundCluster: (value: string) => void;
   selectedItemId: string;
   setSelectedItemId: (id: string) => void;
   reportMonth: string;
@@ -1655,92 +2382,103 @@ function EntryPanel({
   onSaveIar: () => void;
   onSaveRis: () => void;
   risValidationAttempted: boolean;
+  iarValidationAttempted: boolean;
+  icsValidationAttempted: boolean;
+  setIcsValidationAttempted: (value: boolean) => void;
+  risRemarksByItem: Record<string, string>;
   personnelOptions: Partial<Record<PersonnelRole, string[]>>;
+  saveIcs: () => void;
+  today: string;
+  propertyFlow: PropertyFlow;
 }) {
   if (tab === "iar") {
     return (
-      <section className="rounded-lg border border-border bg-card">
-        <FormTitle
+      <section className="rounded-lg border border-border bg-card p-4">
+        <FlowOptionsRow
           title="IAR Input"
           subtitle="Accepted deliveries become Stock Card receipt entries."
+          options={
+            <div className="flow-options-form-inner">
+              <FlowField label="IAR No.">
+                <input
+                  className="flow-input"
+                  placeholder="e.g. IAR-2026-07-10-143005123"
+                  value={iar.iarNo}
+                  onChange={(e) => setIar({ ...iar, iarNo: e.target.value })}
+                />
+              </FlowField>
+              <FlowField label="Supplier">
+                <input
+                  className={`flow-input ${iarValidationAttempted && !iar.supplier.trim() ? "border-red-500 ring-1 ring-red-500 focus:border-red-500 focus:ring-red-500" : ""}`}
+                  placeholder="e.g. Davao Citihardware Inc."
+                  value={iar.supplier}
+                  required
+                  aria-invalid={Boolean(iarValidationAttempted && !iar.supplier.trim())}
+                  onChange={(e) => setIar({ ...iar, supplier: e.target.value })}
+                />
+              </FlowField>
+              <FlowField label="Invoice / DR No.">
+                <input
+                  className={`flow-input ${iarValidationAttempted && !iar.invoiceNo.trim() ? "border-red-500 ring-1 ring-red-500 focus:border-red-500 focus:ring-red-500" : ""}`}
+                  placeholder="e.g. 250876 / DR-0001"
+                  value={iar.invoiceNo}
+                  required
+                  aria-invalid={Boolean(iarValidationAttempted && !iar.invoiceNo.trim())}
+                  onChange={(e) => setIar({ ...iar, invoiceNo: e.target.value })}
+                />
+              </FlowField>
+              <FlowField label="Accepted By">
+                <PersonnelInput
+                  className="flow-input"
+                  placeholder={FORM_DEFAULTS.custodian}
+                  value={iar.acceptedBy}
+                  options={personnelOptions.iar_accepted_by}
+                  onChange={(value) => setIar({ ...iar, acceptedBy: value })}
+                />
+              </FlowField>
+            </div>
+          }
         />
-        <div className="space-y-4 p-4">
-          <div className="grid gap-3 sm:grid-cols-2">
-            <FlowField label="IAR No.">
-              <input
-                className="flow-input"
-                placeholder="e.g. IAR-2026-07-10-143005123"
-                value={iar.iarNo}
-                onChange={(e) => setIar({ ...iar, iarNo: e.target.value })}
-              />
-            </FlowField>
-            <FlowField label="Supplier">
-              <input
-                className="flow-input"
-                placeholder="e.g. Davao Citihardware Inc."
-                value={iar.supplier}
-                onChange={(e) => setIar({ ...iar, supplier: e.target.value })}
-              />
-            </FlowField>
-            <FlowField label="Invoice / DR No.">
-              <input
-                className="flow-input"
-                placeholder="e.g. 250876 / DR-0001"
-                value={iar.invoiceNo}
-                onChange={(e) => setIar({ ...iar, invoiceNo: e.target.value })}
-              />
-            </FlowField>
-            <FlowField label="Accepted By">
-              <PersonnelInput
-                className="flow-input"
-                placeholder={FORM_DEFAULTS.custodian}
-                value={iar.acceptedBy}
-                options={personnelOptions.iar_accepted_by}
-                onChange={(value) => setIar({ ...iar, acceptedBy: value })}
-              />
-            </FlowField>
-          </div>
-          <LineEditor
-            items={inventoryItems}
-            lines={iarLines}
-            onLines={setIarLines}
-            showCost
-            showProductDescription
-            allowAddItem={canWrite}
-          />
-          <FlowActions>
-            <button
-              type="button"
-              disabled={saving}
-              onClick={onClearIar}
-              className="flow-header-btn"
-            >
-              Clear
-            </button>
-            <button
-              disabled={!canWrite || saving}
-              onClick={onSaveIar}
-              className="flow-primary"
-            >
-              <Save className="h-4 w-4" /> {saving ? "Posting..." : "Post IAR"}
-            </button>
-          </FlowActions>
-        </div>
+        <LineEditor
+          items={inventoryItems}
+          lines={iarLines}
+          onLines={setIarLines}
+          showCost
+          showProductDescription
+          allowAddItem={canWrite}
+          propertyFlow={propertyFlow}
+        />
+        <FlowActions>
+          <button
+            type="button"
+            disabled={saving}
+            onClick={onClearIar}
+            className="flow-header-btn"
+          >
+            Clear
+          </button>
+          <button
+            disabled={!canWrite || saving}
+            onClick={onSaveIar}
+            className="flow-primary"
+          >
+            <Save className="h-4 w-4" /> {saving ? "Posting..." : "Post IAR"}
+          </button>
+        </FlowActions>
       </section>
     );
   }
 
   if (tab === "ris") {
     return (
-      <section className="rounded-lg border border-border bg-card">
-        <FormTitle
+      <section className="rounded-lg border border-border bg-card p-4">
+        <FlowOptionsRow
           title="RIS Input"
           subtitle={savedRisLoaded
             ? "Saved RIS loaded for review. Use Cancel to start a new form."
             : "Issued items become Stock Card issue entries and RSMI rows."}
-        />
-        <div className="space-y-4 p-4">
-          <div className="grid gap-3 sm:grid-cols-2">
+          options={
+            <div className="flow-options-form-inner">
             <FlowField label="RIS No.">
               <input
                 className={`flow-input ${risValidationAttempted && !ris.risNo.trim() ? "border-red-500 ring-1 ring-red-500 focus:border-red-500 focus:ring-red-500" : ""}`}
@@ -1816,34 +2554,37 @@ function EntryPanel({
               />
             </FlowField>
           </div>
-          <LineEditor
-            items={risItems}
-            lines={risLines}
-            onLines={setRisLines}
-            checkStock
-            emptyMessage="Post an IAR receipt first before issuing items through RIS."
-          />
-          <FlowActions>
-            <button
-              disabled={!canWrite || saving}
-              onClick={onSaveRis}
-              className="flow-primary"
-            >
-              <Send className="h-4 w-4" />{" "}
-              {saving
-                ? "Issuing..."
-                : savedRisLoaded
-                  ? "Saved RIS Loaded"
-                : ris.verificationStatus === "verified"
-                  ? "RIS Verified"
-                  : ris.verificationStatus === "issued"
-                    ? "Verify RIS"
-                    : "Issue RIS"}
-            </button>
-          </FlowActions>
-        </div>
+          }
+        />
+        <LineEditor
+          items={risItems}
+          lines={risLines}
+          onLines={setRisLines}
+          checkStock
+          remarksByItem={risRemarksByItem}
+          emptyMessage="Post an IAR receipt first before issuing items through RIS."
+        />
+        <FlowActions>
+          <button
+            disabled={!canWrite || saving}
+            onClick={onSaveRis}
+            className="flow-primary"
+          >
+            <Send className="h-4 w-4" />{" "}
+            {saving
+              ? "Issuing..."
+              : savedRisLoaded
+                ? "Saved RIS Loaded"
+              : ris.verificationStatus === "verified"
+                ? "RIS Verified"
+                : ris.verificationStatus === "issued"
+                  ? "Verify RIS"
+                  : "Issue RIS"}
+          </button>
+        </FlowActions>
       </section>
     );
+
   }
 
   if (tab === "stock-card") {
@@ -1874,62 +2615,263 @@ function EntryPanel({
     );
   }
 
+  if (tab === "ics") {
+    return (
+      <section className="rounded-lg border border-border bg-card p-4">
+        <FlowOptionsRow
+          title="ICS Input"
+          subtitle="Inventory Custodian Slip for semi-expendable property issued through RIS."
+          options={
+            <div className="flow-options-form-inner">
+              <FlowField label="ICS No.">
+                <input
+                  className={`flow-input ${icsValidationAttempted && !ics.icsNo.trim() ? "border-red-500 ring-1 ring-red-500 focus:border-red-500 focus:ring-red-500" : ""}`}
+                  placeholder="Reserving next ICS number…"
+                  value={ics.icsNo}
+                  required
+                  aria-invalid={icsValidationAttempted && !ics.icsNo.trim()}
+                  onChange={(e) => setIcs({ ...ics, icsNo: e.target.value })}
+                />
+              </FlowField>
+              <FlowField label="RIS No. · Semi-Expendable RIS">
+                <div className="relative">
+                  <input
+                    className="flow-input"
+                    value={ics.risNo}
+                    onFocus={() => setRisDropdownOpen(true)}
+                    onBlur={() => setTimeout(() => setRisDropdownOpen(false), 200)}
+                    readOnly
+                  />
+                  {risDropdownOpen && (
+                    <div className="absolute z-10 mt-1 w-full border border-border bg-card rounded-md shadow-lg max-h-60 overflow-y-auto">
+                      <button
+                        type="button"
+                        className="w-full px-3 py-2 text-left text-xs text-muted-foreground border-b border-border hover:bg-accent"
+                        onMouseDown={(event) => event.preventDefault()}
+                        onClick={() => void refetchSemiExRis()}
+                      >
+                        {isFetchingSemiExRis ? "Refreshing RIS list…" : "Refresh semi-expendable RIS list"}
+                      </button>
+                      {risOptions.map((option) => (
+                        <div
+                          key={option.id}
+                          className="px-3 py-2 text-sm cursor-pointer hover:bg-accent hover:text-accent-foreground border-b border-border/50 last:border-b-0"
+                          onClick={() => handleRisSelect(option.risNo, option.id)}
+                        >
+                          <div className="font-medium text-foreground">{option.risNo}</div>
+                          <div className="text-xs text-muted-foreground">Semi-expendable property</div>
+                        </div>
+                      ))}
+                      {risOptions.length === 0 && (
+                        <div className="p-2 text-xs text-muted-foreground">
+                          {isFetchingSemiExRis ? "Loading semi-expendable RIS forms…" : "No semi-expendable RIS forms available."}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </FlowField>
+              <FlowField label="Office">
+                <input
+                  className="flow-input"
+                  placeholder="e.g. Supplies and Materials Management"
+                  value={ics.office}
+                  onChange={(e) => setIcs({ ...ics, office: e.target.value })}
+                />
+              </FlowField>
+              <FlowField label="Receive Date">
+                <input
+                  className="flow-input"
+                  type="date"
+                  value={ics.receiveDate}
+                  onChange={(e) => setIcs({ ...ics, receiveDate: e.target.value })}
+                />
+              </FlowField>
+            </div>
+          }
+        />
+        <div className="space-y-4">
+          <div className="border-t border-border pt-4">
+            <div className="text-sm font-semibold mb-3">Receipt Signatures</div>
+            <div className="grid gap-4 sm:grid-cols-2">
+              <div>
+                <label className="block text-xs font-semibold uppercase text-muted-foreground mb-1">Recieve from</label>
+                <div className="grid gap-2">
+                  <input
+                    className="flow-input"
+                    placeholder={FORM_DEFAULTS.custodian}
+                    value={ics.receivedFrom}
+                    onChange={(e) => setIcs({ ...ics, receivedFrom: e.target.value })}
+                  />
+                  <input
+                    className="flow-input"
+                    placeholder="e.g. Sr. TESDS / Supply Officer"
+                    value={ics.receivedFromDesignation}
+                    onChange={(e) => setIcs({ ...ics, receivedFromDesignation: e.target.value })}
+                  />
+                </div>
+              </div>
+              <div>
+                <label className="block text-xs font-semibold uppercase text-muted-foreground mb-1">Recieve by</label>
+                <div className="grid gap-2">
+                  <input
+                    className="flow-input"
+                    placeholder={FORM_DEFAULTS.receivedBy}
+                    value={ics.receivedBy}
+                    onChange={(e) => setIcs({ ...ics, receivedBy: e.target.value })}
+                  />
+                  <input
+                    className="flow-input"
+                    placeholder="e.g. TESD Specialist II"
+                    value={ics.receivedByDesignation}
+                    onChange={(e) => setIcs({ ...ics, receivedByDesignation: e.target.value })}
+                  />
+                </div>
+              </div>
+            </div>
+          </div>
+          <div className="border-t border-border pt-4">
+            <div className="text-sm font-semibold mb-3">Items Received</div>
+            <table className="w-full text-sm">
+              <thead>
+                <tr className="border-b border-border">
+                  <th className="text-left py-2 px-2 font-semibold">Item</th>
+                  <th className="text-right py-2 px-2 font-semibold">Quantity</th>
+                  <th className="text-right py-2 px-2 font-semibold">Unit Cost</th>
+                  <th className="text-right py-2 px-2 font-semibold">Total Cost</th>
+                  <th className="text-left py-2 px-2 font-semibold">Estimated Useful Life</th>
+                </tr>
+              </thead>
+              <tbody>
+                {icsLines.map((line, index) => {
+                  const icsItem = inventoryItems.find((i) => i.id === line.item_id);
+                  return (
+                  <tr key={line.id} className="border-b border-border/50">
+                    <td className="py-2 px-2">{icsItem?.name || "Item placeholder"}</td>
+                    <td className="py-2 px-2 text-right">{line.quantity}</td>
+                    <td className="py-2 px-2 text-right">{line.unitCost}</td>
+                    <td className="py-2 px-2 text-right font-medium">{(Number(line.quantity||0)*Number(line.unitCost||0)).toFixed(2)}</td>
+                    <td className="py-2 px-2">{line.remarks}</td>
+                  </tr>
+                )})}
+              </tbody>
+            </table>
+            {/* add-row-skip */}
+          </div>
+          <FlowActions>
+            <button
+              type="button"
+              disabled={saving}
+              onClick={async () => {
+                const nextIcsNo = await reserveNextIcsNumber(today) || incrementIcsNumber(ics.icsNo, today);
+                setIcs((current) => ({ ...current, icsNo: nextIcsNo, risNo: "" }));
+                setIcsLines(Array.from({ length: 3 }, blankLine));
+                setIcsValidationAttempted(false);
+              }}
+              className="flow-header-btn"
+            >
+              Clear
+            </button>
+            <button
+              disabled={!canWrite || saving}
+              onClick={saveIcs}
+              className="flow-primary"
+            >
+              <Save className="h-4 w-4" /> {saving ? "Saving..." : "Save ICS"}
+            </button>
+          </FlowActions>
+        </div>
+      </section>
+    );
+}
+
   if (tab === "rsmi") return (
-    <section className="rounded-lg border border-border bg-card">
-      <FormTitle
+    <section className="rounded-lg border border-border bg-card p-4">
+      <FlowOptionsRow
         title="RSMI Options"
         subtitle="Select month to generate the report."
+        options={
+          <div className="flow-options-form-inner">
+            <FlowField label="Report Month">
+              <input
+                className="flow-input"
+                type="month"
+                value={reportMonth}
+                onChange={(e) => setReportMonth(e.target.value)}
+              />
+            </FlowField>
+            <FlowField label="Fund Cluster">
+              <FundClusterControl value={rsmiFundCluster} onChange={setRsmiFundCluster} options={rsmiFundClusterOptions} className="flow-input" />
+            </FlowField>
+          </div>
+        }
       />
-      <div className="p-4">
-        <FlowField label="Report Month">
-          <input
-            className="flow-input"
-            type="month"
-            value={reportMonth}
-            onChange={(e) => setReportMonth(e.target.value)}
-          />
-        </FlowField>
-        <FlowField label="Fund Cluster">
-          <FundClusterControl value={rsmiFundCluster} onChange={setRsmiFundCluster} options={rsmiFundClusterOptions} className="flow-input" />
-        </FlowField>
-      </div>
+      {/* RSMI paper is rendered once by the main preview shell below. */}
     </section>
   );
 
+  if (tab === "regspi") return (
+    <section className="rounded-lg border border-border bg-card p-4">
+      <FlowOptionsRow
+        title="RegSPI Options"
+        subtitle="Semi-expendable property issues for selected month and fund cluster."
+        options={
+          <div className="flow-options-form-inner">
+            <FlowField label="Report Month">
+              <input
+                className="flow-input"
+                type="month"
+                value={reportMonth}
+                onChange={(event) => setReportMonth(event.target.value)}
+              />
+            </FlowField>
+            <FlowField label="Fund Cluster">
+              <FundClusterControl value={rsmiFundCluster} onChange={setRsmiFundCluster} options={rsmiFundClusterOptions} className="flow-input" />
+            </FlowField>
+          </div>
+        }
+      />
+    </section>
+  );
+
+
+
   return (
     <section className="rounded-lg border border-border bg-card">
-      <FormTitle
+      <FlowOptionsRow
         title="RPCI Options"
         subtitle="Generate the annual Appendix 66 physical count for supplies."
+        options={
+          <div className="flow-options-form-inner">
+            <FlowField label="Start Date">
+              <input
+                className="flow-input"
+                type="date"
+                value={rpciStartDate}
+                max={rpciEndDate}
+                onChange={(event) => setRpciStartDate(event.target.value)}
+              />
+            </FlowField>
+            <FlowField label="End Date">
+              <input
+                className="flow-input"
+                type="date"
+                value={rpciEndDate}
+                min={rpciStartDate}
+                onChange={(event) => setRpciEndDate(event.target.value)}
+              />
+            </FlowField>
+            <FlowField label="Fund Cluster">
+              <FundClusterControl
+                value={rsmiFundCluster}
+                onChange={setRsmiFundCluster}
+                options={rsmiFundClusterOptions}
+                className="flow-input"
+              />
+            </FlowField>
+          </div>
+        }
       />
-      <div className="grid gap-3 p-4 sm:grid-cols-2">
-        <FlowField label="Start Date">
-          <input
-            className="flow-input"
-            type="date"
-            value={rpciStartDate}
-            max={rpciEndDate}
-            onChange={(event) => setRpciStartDate(event.target.value)}
-          />
-        </FlowField>
-        <FlowField label="End Date">
-          <input
-            className="flow-input"
-            type="date"
-            value={rpciEndDate}
-            min={rpciStartDate}
-            onChange={(event) => setRpciEndDate(event.target.value)}
-          />
-        </FlowField>
-        <FlowField label="Fund Cluster">
-          <FundClusterControl
-            value={rsmiFundCluster}
-            onChange={setRsmiFundCluster}
-            options={rsmiFundClusterOptions}
-            className="flow-input"
-          />
-        </FlowField>
-      </div>
     </section>
   );
 }
@@ -1957,6 +2899,7 @@ function PaperPreview({
   reportMonth,
   setReportMonth,
   rsmiRows,
+  semiExRows,
   rsmiFundCluster,
   setRsmiFundCluster,
   rsmiFundClusterOptions,
@@ -1974,6 +2917,14 @@ function PaperPreview({
   rpciEntries,
   setRpciEntries,
   personnelOptions,
+  ics,
+  setIcs,
+  icsLines,
+  setIcsLines,
+  icsFundCluster,
+  setIcsFundCluster,
+  today,
+  propertyFlow,
 }: {
   tab: FlowTab;
   orientation: Orientation;
@@ -1997,6 +2948,7 @@ function PaperPreview({
   reportMonth: string;
   setReportMonth: (month: string) => void;
   rsmiRows: RsmiRow[];
+  semiExRows: RsmiRow[];
   rsmiFundCluster: string;
   setRsmiFundCluster: (value: string) => void;
   rsmiFundClusterOptions?: readonly string[];
@@ -2014,6 +2966,14 @@ function PaperPreview({
   rpciEntries: Record<string, RpciEntry>;
   setRpciEntries: (entries: Record<string, RpciEntry>) => void;
   personnelOptions: Partial<Record<PersonnelRole, string[]>>;
+  ics: IcsState;
+  setIcs: (state: IcsState) => void;
+  icsLines: Line[];
+  setIcsLines: (lines: Line[]) => void;
+  icsFundCluster: string;
+  setIcsFundCluster: (value: string) => void;
+  today: string;
+  propertyFlow: PropertyFlow;
 }) {
   return (
     <section className="flow-preview-shell">
@@ -2037,8 +2997,10 @@ function PaperPreview({
           {tab === "stock-card" && (
             <StockCardPaper
               orientation={orientation}
+              isSemiExpendable={propertyFlow === "semi-expendable"}
+              isPpe={propertyFlow === "ppe"}
               items={stockCardItems}
-              item={selectedItem}
+              item={selectedItem ?? stockCardItems[0]}
               fundCluster={stockCardFundCluster}
               onFundCluster={setStockCardFundCluster}
               selectedItemId={selectedItemId}
@@ -2057,6 +3019,20 @@ function PaperPreview({
               onForm={setRis}
               lines={risLines}
               onLines={setRisLines}
+              editable={editable}
+              personnelOptions={personnelOptions}
+            />
+          )}
+          {tab === "ics" && (
+            <IcsPaper
+              orientation={orientation}
+              items={inventoryItems}
+              form={ics}
+              fundCluster={icsFundCluster}
+              onFundCluster={setIcsFundCluster}
+              onForm={setIcs}
+              lines={icsLines}
+              onLines={setIcsLines}
               editable={editable}
               personnelOptions={personnelOptions}
             />
@@ -2086,6 +3062,24 @@ function PaperPreview({
               rows={rpciRows}
               entries={rpciEntries}
               onEntries={setRpciEntries}
+              editable={editable}
+            />
+          )}
+          {tab === "rspi" && (
+            <RspiPaper
+              orientation={orientation}
+              fundCluster={rsmiFundCluster}
+              onFundCluster={setRsmiFundCluster}
+              rows={semiExRows}
+              editable={editable}
+            />
+          )}
+          {tab === "regspi" && (
+            <RegSPiPaper
+              orientation={orientation}
+              fundCluster={rsmiFundCluster}
+              onFundCluster={setRsmiFundCluster}
+              rows={semiExRows}
               editable={editable}
             />
           )}
@@ -2495,6 +3489,8 @@ function StockCardPaper({
   onSelectedItemId,
   rows,
   editable,
+  isSemiExpendable,
+  isPpe,
 }: {
   orientation: Orientation;
   items: Item[];
@@ -2505,14 +3501,17 @@ function StockCardPaper({
   onSelectedItemId: (id: string) => void;
   rows: StockRow[];
   editable: boolean;
+  isSemiExpendable: boolean;
+  isPpe: boolean;
 }) {
+  const title = isPpe ? "Property Card" : isSemiExpendable ? "Semi-Expendable Property Card" : "Stock Card";
   return (
     <div className={`flow-paper ${orientation} stock-paper`}>
-      <div className="paper-title-dark">Stock Card</div>
+      <div className="paper-title-dark">{title}</div>
       <table className="paper-grid official-meta-grid stock-meta-grid">
         <tbody>
           <tr>
-            <td colSpan={2}>
+            <td colSpan={6}>
               <strong>Entity Name :</strong>{" "}
               <span className="strong">
                 PROVINCIAL TRAINING CENTER - DAVAO DEL NORTE
@@ -2523,87 +3522,439 @@ function StockCardPaper({
               <FundClusterControl value={fundCluster} onChange={onFundCluster} editable={editable} className="paper-inline-control strong" />
             </td>
           </tr>
-          <tr>
-            <td>
-              <strong>Item :</strong>{" "}
-              {editable ? (
-                <ItemLookup
-                  items={items}
-                  className="paper-inline-control strong"
-                  displayNameOnly
-                  searchOnly
-                  value={selectedItemId}
-                  onChange={onSelectedItemId}
-                  placeholder={
-                    items.length > 0
-                      ? "Type any word from the item name or description"
-                      : "No stock card items available"
-                  }
-                />
-              ) : (
-                <span className="strong">{item?.name || ""}</span>
-              )}
-            </td>
-            <td>
-              <strong>Stock No. :</strong>{" "}
-              <span className="strong">{item?.stock_number || ""}</span>
-            </td>
-            <td>
-              <strong>Available Balance :</strong>{" "}
-              <span className="strong">
-                {item ? `${rows.at(-1)?.balance ?? Number(item.quantity) ?? 0} ${item.unit || ""}`.trim() : ""}
-              </span>
-            </td>
-          </tr>
-          <tr>
-            <td colSpan={2}>
-              <strong>Description :</strong>{" "}
-              <span className="strong">{itemDescription(item)}</span>
-            </td>
-            <td>
-              <strong>Unit of Measurement :</strong>{" "}
-              <span className="strong">{item?.unit || ""}</span>
-            </td>
-          </tr>
+          {isSemiExpendable ? (
+            <>
+              <tr>
+                <td colSpan={5}>
+                  <strong>Semi-Expendable Property:</strong>{" "}
+                  {editable ? (
+                    <ItemLookup
+                      items={items}
+                      className="paper-inline-control strong"
+                      displayNameOnly
+                      searchOnly
+                      value={selectedItemId}
+                      onChange={onSelectedItemId}
+                      placeholder={
+                        items.length > 0
+                          ? "Type any word from the item name or description"
+                          : "No stock card items available"
+                      }
+                    />
+                  ) : (
+                    <span className="strong">{item?.name || ""}</span>
+                  )}
+                </td>
+                <td colSpan={2}>
+                  <strong>Semi-Expendable Property Number :</strong>{" "}
+                  <span className="strong">{item?.stock_number || ""}</span>
+                </td>
+              </tr>
+              <tr>
+                <td colSpan={7}>
+                  <strong>Description :</strong>{" "}
+                  <span className="strong">{itemDescription(item)}</span>
+                </td>
+              </tr>
+            </>
+          ) : (
+            <>
+              <tr>
+                <td colSpan={5}>
+                  <strong>{isPpe ? "Property :" : "Item :"}</strong>{" "}
+                  {editable ? (
+                    <ItemLookup
+                      items={items}
+                      className="paper-inline-control strong"
+                      displayNameOnly
+                      searchOnly
+                      value={selectedItemId}
+                      onChange={onSelectedItemId}
+                      placeholder={
+                        items.length > 0
+                          ? "Type any word from the item name or description"
+                          : "No stock card items available"
+                      }
+                    />
+                  ) : (
+                    <span className="strong">{item?.name || ""}</span>
+                  )}
+                </td>
+                <td>
+                  <strong>{isPpe ? "Property No. :" : "Stock No. :"}</strong>{" "}
+                  <span className="strong">{item?.stock_number || ""}</span>
+                </td>
+                <td>
+                  <strong>Available Balance :</strong>{" "}
+                  <span className="strong">
+                    {item ? `${item.quantity ?? 0} ${item.unit || ""}`.trim() : ""}
+                  </span>
+                </td>
+              </tr>
+              <tr>
+                <td colSpan={5}>
+                  <strong>Description :</strong>{" "}
+                  <span className="strong">{itemDescription(item)}</span>
+                </td>
+                <td colSpan={2}>
+                  <strong>Unit of Measurement :</strong>{" "}
+                  <span className="strong">{item?.unit || ""}</span>
+                </td>
+              </tr>
+            </>
+          )}
         </tbody>
       </table>
-      <table className="paper-grid stock-card">
+      <table className={`paper-grid ${isSemiExpendable ? "semi-expendable-card" : "stock-card"}`}>
         <thead>
           <tr>
             <th rowSpan={2}>Date</th>
             <th rowSpan={2}>Reference</th>
-            <th>Receipt</th>
-            <th colSpan={2}>Issue</th>
-            <th>Balance</th>
-            <th rowSpan={2}>No. of Days to Consume</th>
+            {isSemiExpendable ? (
+              <>
+                <th colSpan={3}>Receipt</th>
+                <th colSpan={3}>Issue/Transfer/Disposal</th>
+              </>
+            ) : (
+              <>
+                <th colSpan={2}>Receipt</th>
+                <th colSpan={2}>Issue</th>
+              </>
+            )}
+            {isSemiExpendable ? (
+              <>
+                <th>Balance</th>
+                <th rowSpan={2}>Amount</th>
+                <th rowSpan={2}>Remarks</th>
+              </>
+            ) : (
+              <>
+                <th>Balance</th>
+                <th rowSpan={2}>No. of Days to Consume</th>
+              </>
+            )}
           </tr>
           <tr>
-            <th>Qty.</th>
-            <th>Quantity</th>
-            <th>Office</th>
-            <th>Qty.</th>
+            {isSemiExpendable ? (
+              <>
+                <th>Qty.</th>
+                <th>Unit Cost</th>
+                <th>Total Cost</th>
+                <th>Item No.</th>
+                <th>Qty.</th>
+                <th>Office/Officer</th>
+                <th>Qty.</th>
+              </>
+            ) : (
+              <>
+                <th>Qty.</th>
+                <th>Quantity</th>
+                <th>Qty.</th>
+                <th>Office</th>
+                <th>Qty.</th>
+              </>
+            )}
           </tr>
         </thead>
         <tbody>
-          {padRows(rows, 24).map((row, index) => (
+          {padRows(rows, 12).map((row, index) => (
             <tr key={row?.id || index}>
               <td>
                 {row ? format(new Date(row.created_at), "MM/dd/yyyy") : ""}
               </td>
               <td>
-                {extractReference(row?.remarks)}
+                {displayTransactionReference(row?.remarks)}
               </td>
-              <td className="right">
-                {row?.type === "IN" ? row.quantity : ""}
-              </td>
-              <td className="right">
-                {row?.type === "OUT" ? row.quantity : ""}
-              </td>
-              <td>{extractOffice(row?.remarks)}</td>
-              <td className="right">{row?.balance ?? ""}</td>
-              <td></td>
+              {isSemiExpendable ? (
+                <>
+                  <td className="right">
+                    {row?.type === "IN" ? row.quantity : ""}
+                  </td>
+                  <td className="right">
+                    {row?.type === "IN" && row?.item?.acquisition_cost ? Number(row.item.acquisition_cost).toFixed(2) : ""}
+                  </td>
+                  <td className="right">
+                    {row?.type === "IN" && row?.item?.acquisition_cost && Number(row.quantity) ? (Number(row.quantity) * Number(row.item.acquisition_cost)).toFixed(2) : ""}
+                  </td>
+                  <td>
+                    {row?.type === "OUT" && row.item?.stock_number ? row.item.stock_number : ""}
+                  </td>
+                  <td className="right">
+                    {row?.type === "OUT" ? row.quantity : ""}
+                  </td>
+                  <td>{extractOffice(row?.remarks)}</td>
+                  <td className="right">{row?.balance ?? ""}</td>
+                  <td className="right">
+                    {row?.type === "OUT" && item ? ((Number(row.quantity) * Number(item.acquisition_cost || 0)) || "").toString() : ""}
+                  </td>
+                  <td>{row?.remarks || ""}</td>
+                </>
+              ) : (
+                <>
+                  <td className="right">
+                    {row?.type === "IN" ? row.quantity : ""}
+                  </td>
+                  <td></td>
+                  <td className="right">
+                    {row?.type === "OUT" ? row.quantity : ""}
+                  </td>
+                  <td>{extractOffice(row?.remarks)}</td>
+                  <td className="right">{row?.balance ?? ""}</td>
+                  <td></td>
+                </>
+              )}
             </tr>
           ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+function IcsPaper({
+  orientation,
+  items,
+  form,
+  fundCluster,
+  onFundCluster,
+  onForm,
+  lines,
+  onLines,
+  editable,
+  personnelOptions,
+}: {
+  orientation: Orientation;
+  items: Item[];
+  form: IcsState;
+  fundCluster: string;
+  onFundCluster: (value: string) => void;
+  onForm: (form: IcsState) => void;
+  lines: Line[];
+  onLines: (lines: Line[]) => void;
+  editable: boolean;
+  personnelOptions: Partial<Record<PersonnelRole, string[]>>;
+}) {
+  const displayLines = editable
+    ? padRows(lines, Math.max(12, lines.length))
+    : padRows(lines.filter((line) => line.item_id || line.quantity.trim()), 12);
+
+  function updateLine(id: string, patch: Partial<Line>) {
+    onLines(
+      lines.map((line) => (line.id === id ? { ...line, ...patch } : line)),
+    );
+  }
+
+  function addLine() {
+    onLines([...lines, blankLine()]);
+  }
+
+  function removeLine(id: string) {
+    onLines(lines.length > 1 ? lines.filter((line) => line.id !== id) : [blankLine()]);
+  }
+
+  return (
+    <div className={`flow-paper ${orientation} ics-paper official-paper`}>
+      <div className="paper-title-dark">INVENTORY CUSTODIAN SLIP</div>
+      <table className="paper-grid ics-header-grid">
+        <tbody>
+          <tr>
+            <td colSpan={2}>
+              <strong>Entity Name :</strong>{" "}
+              <span className="strong">
+                PROVINCIAL TRAINING CENTER - DAVAO DEL NORTE
+              </span>
+            </td>
+            <td colSpan={2}>
+              <strong>Fund Cluster :</strong>{" "}
+              <FundClusterControl value={fundCluster} onChange={onFundCluster} editable={editable} className="paper-inline-control strong" />
+            </td>
+          </tr>
+          <tr>
+            <td colSpan={2}>
+              <strong>ICS No. :</strong>{" "}
+              {editable ? (
+                <input
+                  className="paper-inline-control strong"
+                  placeholder="e.g. ICS-2026-11-05-0000001"
+                  value={form.icsNo}
+                  onChange={(event) => onForm({ ...form, icsNo: event.target.value })}
+                />
+              ) : (
+                <span className="strong">{form.icsNo}</span>
+              )}
+            </td>
+            <td colSpan={2}>
+              <strong>RIS No. :</strong>{" "}
+              {editable ? (
+                <input
+                  className="paper-inline-control strong"
+                  placeholder="e.g. RIS-2026-11-05-0000083"
+                  value={form.risNo}
+                  onChange={(event) => onForm({ ...form, risNo: event.target.value })}
+                />
+              ) : (
+                <span className="strong">{form.risNo || "-"}</span>
+              )}
+            </td>
+          </tr>
+        </tbody>
+      </table>
+      <table className="paper-grid ics-items-grid">
+        <thead>
+          <tr>
+            <th className="ics-qty-col">Quantity</th>
+            <th className="ics-unit-col">Unit</th>
+            <th colSpan={2} className="ics-amount-col">Amount</th>
+            <th className="ics-desc-col">Description</th>
+            <th className="ics-itemno-col">Item No.</th>
+            <th className="ics-life-col">Estimated Useful Life</th>
+            {editable && <th rowSpan={2} className="ics-action-col print-hidden" aria-label="Row actions" />}
+          </tr>
+          <tr>
+            <th></th>
+            <th></th>
+            <th className="ics-unitcost-col">Unit Cost</th>
+            <th className="ics-totalcost-col">Total Cost</th>
+            <th></th>
+            <th></th>
+            <th></th>
+          </tr>
+        </thead>
+        <tbody>
+          {displayLines.map((line, index) => {
+            const sourceLine = editable ? (line as Line | null) : null;
+            const previewLine = getPreviewLine(items, line);
+            const item = previewLine?.item;
+            const quantity = Number(previewLine?.quantity || 0);
+            const unitCost = Number(previewLine?.unitCost || item?.acquisition_cost || 0);
+            const totalCost = quantity * unitCost;
+            return (
+              <tr key={sourceLine?.id || previewLine?.id || index}>
+                <td className="right">
+                  {editable ? (
+                    <input
+                      className="paper-cell-control right ics-qty-input"
+                      type="number"
+                      min={1}
+                      placeholder="Qty."
+                      value={sourceLine?.quantity || ""}
+                      onChange={(e) => updateLine(sourceLine!.id, { quantity: e.target.value })}
+                    />
+                  ) : (
+                    quantity || ""
+                  )}
+                </td>
+                <td>{item?.unit || ""}</td>
+                <td className="right">
+                  {editable ? (
+                    <input
+                      className="paper-cell-control right"
+                      type="text"
+                      inputMode="decimal"
+                      placeholder="0.00"
+                      value={sourceLine?.unitCost || ""}
+                      onChange={(e) => updateLine(sourceLine!.id, { unitCost: e.target.value })}
+                    />
+                  ) : (
+                    unitCost.toFixed(2)
+                  )}
+                </td>
+                <td className="right">
+                  {totalCost.toFixed(2)}
+                </td>
+                <td>
+                  {editable ? (
+                    <div className="grid gap-1">
+                      <ItemLookup
+                        items={items}
+                        className="paper-cell-control"
+                        displayNameOnly
+                        value={sourceLine?.item_id || ""}
+                        onChange={(itemId) => {
+                          const selected = items.find((candidate) => candidate.id === itemId);
+                          updateLine(sourceLine!.id, {
+                            item_id: itemId,
+                            productDescription: selected?.description || "",
+                            unitCost: selected ? String(Number(selected.acquisition_cost || 0)) : "",
+                          });
+                        }}
+                      />
+                      <AutoResizeTextarea
+                        className="paper-cell-control product-description-control"
+                        rows={2}
+                        value={sourceLine?.productDescription ?? item?.description ?? ""}
+                        onChange={(value) => updateLine(sourceLine!.id, { productDescription: value })}
+                      />
+                    </div>
+                  ) : (
+                    <div className="grid gap-1">
+                      <span>{item?.name || ""}</span>
+                      <small className="whitespace-pre-wrap">{item?.description || previewLine?.productDescription || ""}</small>
+                    </div>
+                  )}
+                </td>
+                <td>{item?.stock_number || ""}</td>
+                <td>
+                  {editable ? (
+                    <input
+                      className="paper-cell-control"
+                      placeholder="e.g. 3 years"
+                      value={sourceLine?.remarks || ""}
+                      onChange={(e) => updateLine(sourceLine!.id, { remarks: e.target.value })}
+                    />
+                  ) : (
+                    sourceLine?.remarks || ""
+                  )}
+                </td>
+                {editable && (
+                  <td className="center print-hidden">
+                    {sourceLine && (
+                      <button
+                        className="flow-icon text-destructive"
+                        onClick={() => removeLine(sourceLine.id)}
+                        title="Remove row"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+                  </td>
+                )}
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+      {editable && (
+        <button className="flow-secondary mt-3" onClick={addLine}>
+          <Plus className="h-4 w-4" /> Add Row
+        </button>
+      )}
+      <table className="paper-grid ics-signatures-grid">
+        <tbody>
+          <tr>
+            <td colSpan={2}>
+              <div className="signature-block-cell">
+                <div className="signature-label-small">Recieve from:</div>
+                <div className="signature-name">{form.receivedFrom}</div>
+                <div className="signature-subtitle">Signature Over Printed Name</div>
+                <div className="signature-title">{form.receivedFromDesignation}</div>
+                <div className="signature-subtitle">Position/Office</div>
+                <div className="signature-date">{shortDate(form.receiveDate)}</div>
+                <div className="signature-subtitle">Date</div>
+              </div>
+            </td>
+            <td colSpan={2}>
+              <div className="signature-block-cell">
+                <div className="signature-label-small">Recieve by:</div>
+                <div className="signature-name">{form.receivedBy}</div>
+                <div className="signature-subtitle">Signature Over Printed Name</div>
+                <div className="signature-title">{form.receivedByDesignation}</div>
+                <div className="signature-subtitle">Position/Office</div>
+                <div className="signature-date">{shortDate(form.receiveDate)}</div>
+                <div className="signature-subtitle">Date</div>
+              </div>
+            </td>
+          </tr>
         </tbody>
       </table>
     </div>
@@ -2732,6 +4083,7 @@ function RisPaper({
             <th colSpan={4}>Requisition</th>
             <th colSpan={2}>Stock Available?</th>
             <th colSpan={2}>Issue</th>
+            {editable && <th rowSpan={2} className="action-col print-hidden" aria-label="Row actions" />}
           </tr>
           <tr>
             <th className="stock-no-col">Stock No.</th>
@@ -2742,7 +4094,6 @@ function RisPaper({
             <th>No</th>
             <th className="qty-col">Qty.</th>
             <th>Remarks</th>
-            {editable && <th className="action-col print-hidden"></th>}
           </tr>
         </thead>
         <tbody>
@@ -3205,7 +4556,7 @@ function RsmiPaper({
         <tbody>
           {padRows(rows, 12).map((row, index) => (
             <tr key={row?.id || index}>
-              <td>{row?.risNo || ""}</td>
+              <td>{row?.icsNo || row?.risNo || ""}</td>
               <td>{row?.responsibilityCenterCode || ""}</td>
               <td>{row?.stockNo || ""}</td>
               <td>{row?.item || ""}</td>
@@ -3257,6 +4608,268 @@ function RsmiPaper({
           `${FORM_DEFAULTS.accountingStaff}\n${FORM_DEFAULTS.accountingDesignation}`,
         ]}
       />
+    </div>
+  );
+}
+
+function RspiPaper({
+  orientation,
+  fundCluster,
+  onFundCluster,
+  rows,
+  editable,
+}: {
+  orientation: Orientation;
+  fundCluster: string;
+  onFundCluster: (value: string) => void;
+  rows: RsmiRow[];
+  editable: boolean;
+}) {
+  const [serialNo, setSerialNo] = useState("");
+  const [dateIssued, setDateIssued] = useState("");
+  return (
+    <div className={`flow-paper ${orientation} rspi-paper official-paper`}>
+      <div className="paper-title-dark">REPORT OF SEMI-EXPENDABLE PROPERTY ISSUED</div>
+      <table className="paper-grid official-meta-grid">
+        <tbody>
+          <tr>
+            <td colSpan={6}>
+              <strong>Entity Name :</strong>{" "}
+              <span className="strong">
+                PROVINCIAL TRAINING CENTER - DAVAO DEL NORTE
+              </span>
+            </td>
+            <td colSpan={2}>
+              <strong>Serial No:</strong>{" "}
+              {editable ? (
+                <input
+                  className="paper-inline-control strong"
+                  value={serialNo}
+                  onChange={(event) => setSerialNo(event.target.value)}
+                />
+              ) : (
+                <span className="strong">{serialNo || ""}</span>
+              )}
+            </td>
+          </tr>
+          <tr>
+            <td colSpan={6}>
+              <strong>Fund Cluster:</strong>{" "}
+              <FundClusterControl
+                value={fundCluster}
+                onChange={onFundCluster}
+                editable={editable}
+                className="paper-inline-control strong"
+              />
+            </td>
+            <td colSpan={2}>
+              <strong>Date:</strong>{" "}
+              {editable ? (
+                <input
+                  className="paper-inline-control strong"
+                  type="date"
+                  value={dateIssued}
+                  onChange={(event) => setDateIssued(event.target.value)}
+                />
+              ) : (
+                <span className="strong">{dateIssued || ""}</span>
+              )}
+            </td>
+          </tr>
+        </tbody>
+      </table>
+      <table className="paper-grid rspi-grid">
+        <colgroup>
+          <col style={{ width: "8%" }} /><col style={{ width: "11%" }} />
+          <col style={{ width: "12%" }} /><col style={{ width: "18%" }} />
+          <col style={{ width: "9%" }} /><col style={{ width: "9%" }} />
+          <col style={{ width: "14%" }} /><col style={{ width: "19%" }} />
+        </colgroup>
+        <thead>
+          <tr>
+            <th colSpan={6}>
+              To be filled out by the Property and/or Supply Division Unit
+            </th>
+            <th colSpan={2}>
+              To be filled out by the Accounting Division Unit
+            </th>
+          </tr>
+          <tr>
+            <th>ICS No.</th>
+            <th>Responsibility Center Code</th>
+            <th>Semi-Expendable Property No.</th>
+            <th>Item Description</th>
+            <th>Unit</th>
+            <th>Quantity Issued</th>
+            <th>Unit Cost</th>
+            <th>Amount</th>
+          </tr>
+        </thead>
+        <tbody>
+          {padRows(rows, 22).map((row, index) => (
+            <tr key={row?.id || index}>
+              <td>{row?.risNo || ""}</td>
+              <td>{row?.responsibilityCenterCode || ""}</td>
+              <td>{row?.stockNo || ""}</td>
+              <td>{row?.item || ""}</td>
+              <td>{row?.unit || ""}</td>
+              <td className="right">{row?.quantity || ""}</td>
+              <td className="right">{row?.unitCost ? peso(row.unitCost) : ""}</td>
+              <td className="right">{row?.amount ? peso(row.amount) : ""}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      <table className="paper-grid rspi-grid rspi-footer">
+        <colgroup>
+          <col style={{ width: "8%" }} /><col style={{ width: "11%" }} />
+          <col style={{ width: "12%" }} /><col style={{ width: "18%" }} />
+          <col style={{ width: "9%" }} /><col style={{ width: "9%" }} />
+          <col style={{ width: "14%" }} /><col style={{ width: "19%" }} />
+        </colgroup>
+        <tbody>
+          <tr>
+            <td colSpan={5}>
+              <div className="rspi-certification">I hereby certify to the correctness of the above information</div>
+              <div className="rspi-signature-name">ENGR. JENY E. BUSCANO</div>
+              <div className="rspi-signature-caption">
+                Signature over Printed Name of Property and/or Supply Custodian
+              </div>
+            </td>
+            <td colSpan={3}>
+              <div className="rspi-posted-by">Posted by:</div>
+              <div className="rspi-signature-name">ERICK VINCENT L. FERMIL</div>
+              <div className="rspi-signature-caption">
+                Signature over Printed Name of Designated Accounting Staff
+              </div>
+            </td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+function RegSPiPaper({
+  orientation,
+  fundCluster,
+  onFundCluster,
+  rows,
+  editable,
+}: {
+  orientation: Orientation;
+  fundCluster: string;
+  onFundCluster: (value: string) => void;
+  rows: RsmiRow[];
+  editable: boolean;
+}) {
+  const [serialNo, setSerialNo] = useState("");
+  const [dateIssued, setDateIssued] = useState("");
+  return (
+    <div className={`flow-paper ${orientation} regspi-paper official-paper`}>
+      <div className="paper-title-dark">
+        REGISTRY OF SEMI-EXPENDABLE PROPERTY ISSUED
+      </div>
+      <table className="paper-grid official-meta-grid">
+        <tbody>
+          <tr>
+            <td colSpan={7}>
+              <strong>Entity Name :</strong>{" "}
+              <span className="strong">
+                PROVINCIAL TRAINING CENTER - DAVAO DEL NORTE
+              </span>
+            </td>
+            <td colSpan={8}>
+              <strong>Fund Cluster:</strong>{" "}
+              <FundClusterControl
+                value={fundCluster}
+                onChange={onFundCluster}
+                editable={editable}
+                className="paper-inline-control strong"
+              />
+            </td>
+          </tr>
+        </tbody>
+      </table>
+      <table className="paper-grid regspi-grid">
+        <colgroup>
+          <col style={{ width: "7%" }} /><col style={{ width: "11%" }} />
+          <col style={{ width: "8%" }} /><col style={{ width: "12%" }} />
+          <col style={{ width: "6%" }} /><col style={{ width: "3%" }} />
+          <col style={{ width: "8%" }} /><col style={{ width: "3%" }} />
+          <col style={{ width: "8%" }} /><col style={{ width: "3%" }} />
+          <col style={{ width: "8%" }} /><col style={{ width: "5%" }} />
+          <col style={{ width: "4%" }} /><col style={{ width: "6%" }} />
+          <col style={{ width: "8%" }} />
+        </colgroup>
+        <thead>
+          <tr>
+            <th rowSpan={2}>DATE</th>
+            <th colSpan={2}>Reference</th>
+            <th rowSpan={2}>Item Description</th>
+            <th rowSpan={2}>Estimated Useful Life</th>
+            <th colSpan={2}>Issued</th>
+            <th colSpan={2}>Returned</th>
+            <th colSpan={2}>Re-issued</th>
+            <th rowSpan={2}>Disposed</th>
+            <th colSpan={2}>Balance</th>
+            <th rowSpan={2}>Remarks</th>
+          </tr>
+          <tr>
+            <th>ICS No./RSPP No.</th>
+            <th>Item/Property No.</th>
+            <th>Qty.</th>
+            <th>Office/Officer</th>
+            <th>Qty.</th>
+            <th>Office/Officer</th>
+            <th>Qty.</th>
+            <th>Office/Officer</th>
+            <th>Qty.</th>
+            <th>Amount</th>
+          </tr>
+        </thead>
+        <tbody>
+          {padRows(rows, 12).map((row, index) => (
+            <tr key={row?.id || index}>
+              <td><span className="regspi-cell-text">{row?.date ? format(new Date(row.date), "MM/dd/yyyy") : ""}</span></td>
+              <td><span className="regspi-cell-text" title={row?.icsNo || row?.risNo || ""}>{row?.icsNo || row?.risNo || ""}</span></td>
+              <td><span className="regspi-cell-text" title={row?.stockNo || ""}>{row?.stockNo || ""}</span></td>
+              <td><span className="regspi-cell-text" title={row?.item || ""}>{row?.item || ""}</span></td>
+              <td><span className="regspi-cell-text" title={row?.usefulLife || ""}>{row?.usefulLife || ""}</span></td>
+              <td className="right">{row?.movement === "issued" ? row.quantity || "" : ""}</td>
+              <td><span className="regspi-cell-text" title={row?.movement === "issued" ? [row.office, row.officer].filter(Boolean).join(" / ") : ""}>{row?.movement === "issued" ? [row.office, row.officer].filter(Boolean).join(" / ") : ""}</span></td>
+              <td className="right">{row?.movement === "returned" ? row.quantity || "" : ""}</td>
+              <td><span className="regspi-cell-text" title={row?.movement === "returned" ? [row.office, row.officer].filter(Boolean).join(" / ") : ""}>{row?.movement === "returned" ? [row.office, row.officer].filter(Boolean).join(" / ") : ""}</span></td>
+              <td className="right">{row?.movement === "reissued" ? row.quantity || "" : ""}</td>
+              <td><span className="regspi-cell-text" title={row?.movement === "reissued" ? [row.office, row.officer].filter(Boolean).join(" / ") : ""}>{row?.movement === "reissued" ? [row.office, row.officer].filter(Boolean).join(" / ") : ""}</span></td>
+              <td className="right">{row?.movement === "disposed" ? row.quantity || "" : ""}</td>
+              <td className="right">{row?.quantity || ""}</td>
+              <td className="right">{row?.amount ? peso(row.amount) : ""}</td>
+              <td><span className="regspi-cell-text" title={row?.remarks || ""}>{row?.remarks || ""}</span></td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      <table className="paper-grid regspi-signatures-grid">
+        <tbody>
+          <tr>
+            <td colSpan={8}>
+              <div className="regspi-signature-top regspi-certification">I hereby certify to the correctness of the above information</div>
+              <div className="regspi-signature-name">ENGR. JENY E. BUSCANO</div>
+              <div className="regspi-signature-caption">
+                Signature over Printed Name of Property and/or Supply Custodian
+              </div>
+            </td>
+            <td colSpan={7}>
+              <div className="regspi-signature-top regspi-posted-by">Posted by:</div>
+              <div className="regspi-signature-name">ERICK VINCENT L. FERMIL</div>
+              <div className="regspi-signature-caption">
+                Signature over Printed Name of Designated Accounting Staff
+              </div>
+            </td>
+          </tr>
+        </tbody>
+      </table>
     </div>
   );
 }
@@ -3413,17 +5026,23 @@ function LineEditor({
   checkStock = false,
   allowAddItem = false,
   emptyMessage = "No items available.",
+  remarksByItem,
+  propertyFlow,
 }: {
   items: Item[];
   lines: Line[];
   onLines: (lines: Line[]) => void;
   showCost?: boolean;
   showProductDescription?: boolean;
+  // Remarks already recorded for the item on its IAR receipt. Filled into the
+  // line when the item is picked so the RIS Remarks column inherits them.
+  remarksByItem?: Record<string, string>;
   // true where the form consumes stock (RIS issuance) so the entered quantity is
   // capped and flagged against the live on-hand quantity from Inventory.
   checkStock?: boolean;
   allowAddItem?: boolean;
   emptyMessage?: string;
+  propertyFlow?: PropertyFlow;
 }) {
   const queryClient = useQueryClient();
   const [itemToAdd, setItemToAdd] = useState<{ lineId: string; name: string; description: string } | null>(null);
@@ -3441,6 +5060,15 @@ function LineEditor({
 
   function removeLine(id: string) {
     onLines(lines.length > 1 ? lines.filter((line) => line.id !== id) : [blankLine()]);
+  }
+
+  function remarksForItemChange(line: Line, itemId: string) {
+    if (!remarksByItem) return line.remarks;
+    const inherited = line.item_id ? remarksByItem[line.item_id] || "" : "";
+    // Keep anything the user typed themselves; replace a remark that was only
+    // inherited from the previously selected item.
+    if (line.remarks.trim() && line.remarks.trim() !== inherited) return line.remarks;
+    return remarksByItem[itemId] || "";
   }
 
   return (
@@ -3502,6 +5130,7 @@ function LineEditor({
                         item_id: itemId,
                         priceLotId: firstGroup?.lots[0]?.id || "",
                         priceLotIds: firstGroup?.lots.map((lot) => lot.id) || [],
+                        remarks: remarksForItemChange(line, itemId),
                         ...(showCost ? { unitCost: selected ? String(Number(selected.acquisition_cost || 0)) : "" } : {}),
                         ...(showProductDescription ? { productDescription: selected?.description || "" } : {}),
                       });
@@ -3515,6 +5144,7 @@ function LineEditor({
                       priceLotIds: lots.map((lot) => lot.id),
                       unitCost: String(unitCost),
                       quantity: "",
+                      remarks: remarksForItemChange(line, itemId),
                     }) : undefined}
                     placeholder="Type item name or description"
                   />
@@ -3629,6 +5259,7 @@ function LineEditor({
           cats={categories}
           initialName={itemToAdd.name}
           initialDescription={itemToAdd.description}
+          propertyFlow={propertyFlow as "supplies" | "semi-expendable" | "ppe"}
           onClose={() => setItemToAdd(null)}
           onCategoryCreated={() => { void queryClient.invalidateQueries({ queryKey: ["categories"] }); }}
           onSaved={(createdItem) => {
@@ -3659,35 +5290,73 @@ function FlowSupportPanel({
   placement,
   stats,
   inventoryItems,
-  transactions,
+  iarReceiptItems,
+  isLoadingIarReceiptItems,
+  iarReceiptItemsError,
+  risFormRecords,
+  isLoadingRisFormRecords,
+  risFormRecordsError,
   reportMonth,
   onSelectIarReceipt,
   loadingIarReceiptId,
   onSelectRisIssue,
   loadingRisIssueId,
   onBackup,
+  canBackup,
 }: {
   placement: "side" | "bottom";
   stats: FlowStats;
   inventoryItems: Item[];
-  transactions: Transaction[];
+  iarReceiptItems: any[];
+  isLoadingIarReceiptItems: boolean;
+  iarReceiptItemsError?: string;
+  risFormRecords: any[];
+  isLoadingRisFormRecords: boolean;
+  risFormRecordsError?: string;
   reportMonth: string;
   onSelectIarReceipt: (transaction: Transaction) => Promise<void>;
   loadingIarReceiptId: string;
   onSelectRisIssue: (transaction: Transaction) => Promise<void>;
   loadingRisIssueId: string;
   onBackup: () => Promise<Record<string, unknown[]>>;
+  canBackup: boolean;
 }) {
   const isBottom = placement === "bottom";
   const [backupBusy, setBackupBusy] = useState(false);
-  const iarRows = transactions
-    .filter((tx) => tx.type === "IN" && isIarTransaction(tx))
-    .slice(-8)
-    .reverse();
-  const risRows = transactions
-    .filter((tx) => tx.type === "OUT" && isRisTransaction(tx))
-    .slice(-8)
-    .reverse();
+  const iarRows: Transaction[] = iarReceiptItems.slice(0, 8).map((row: any) => ({
+    id: row.id,
+    item_id: row.item_id,
+    type: "IN",
+    quantity: row.quantity,
+    staff_name: null,
+    remarks: `IAR ${row.iar?.iar_no || ""}`,
+    created_at: row.created_at,
+    source_form_type: "IAR",
+    source_form_id: row.iar_id,
+    product_description: row.product_description,
+    item: row.item,
+  }));
+  const risRows: Transaction[] = risFormRecords
+    .map((form: any) => ({
+      id: String(form.id),
+      item_id: "",
+      type: "OUT" as const,
+      quantity: Number(form.quantity || 0),
+      staff_name: null,
+      remarks: `RIS ${form.ris_no || ""}`,
+      created_at: String(form.created_at || ""),
+      source_form_type: "RIS",
+      source_form_id: String(form.id),
+      item: {
+        id: "",
+        name: String(form.item_name || "No item listed"),
+        quantity: Number(form.quantity || 0),
+        unit: String(form.unit || "pcs"),
+      },
+      display_status: risStatusLabel(form.status),
+    }))
+    .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime())
+    .slice(0, 8);
 
   function exportSummary() {
     exportCSV(
@@ -3736,7 +5405,7 @@ function FlowSupportPanel({
           <div className="text-xs text-muted-foreground">Quick actions for this form dashboard</div>
         </div>
         <div className="flex items-center gap-1">
-          <button
+          {canBackup && <button
             type="button"
             onClick={() => void downloadBackup()}
             disabled={backupBusy}
@@ -3744,7 +5413,7 @@ function FlowSupportPanel({
             title="Download Forms Flow data backup"
           >
             <Download className="h-3.5 w-3.5" /> {backupBusy ? "Backing up…" : "Backup"}
-          </button>
+          </button>}
           <SummaryActions onExport={exportSummary} onPrint={() => window.print()} />
         </div>
       </div>
@@ -3765,6 +5434,8 @@ function FlowSupportPanel({
           loadingRowId={loadingIarReceiptId}
           actionLabel="Load IAR"
           empty="No IAR receipts posted yet."
+          loading={isLoadingIarReceiptItems}
+          error={iarReceiptItemsError}
         />
         <SupportTable
           title="Recent RIS Issues"
@@ -3772,7 +5443,10 @@ function FlowSupportPanel({
           onSelectRow={onSelectRisIssue}
           loadingRowId={loadingRisIssueId}
           actionLabel="Load RIS"
-          empty="No RIS issues posted yet."
+          empty="No RIS records found."
+          loading={isLoadingRisFormRecords}
+          error={risFormRecordsError}
+          showStatus
         />
 
         <section
@@ -3794,7 +5468,7 @@ function FlowSupportPanel({
               <tbody>
                 {inventoryItems.slice(0, 12).map((item) => (
                   <tr key={item.id}>
-                    <td>{item.name}</td>
+                    <td>{displayItemName(item.name)}</td>
                     <td>{item.unit}</td>
                     <td className="text-right tabular-nums">{item.quantity}</td>
                     <td>{item.quantity > 0 ? "Available" : "Out"}</td>
@@ -3845,6 +5519,9 @@ function SupportTable({
   loadingRowId,
   actionLabel,
   empty,
+  loading = false,
+  error,
+  showStatus = false,
 }: {
   title: string;
   rows: Transaction[];
@@ -3852,6 +5529,9 @@ function SupportTable({
   loadingRowId?: string;
   actionLabel?: string;
   empty: string;
+  loading?: boolean;
+  error?: string;
+  showStatus?: boolean;
 }) {
   return (
     <section className="rounded-lg border border-border bg-card">
@@ -3866,6 +5546,7 @@ function SupportTable({
               <th>Item</th>
               <th className="text-right">Qty.</th>
               <th>Date</th>
+              {showStatus && <th>Status</th>}
             </tr>
           </thead>
           <tbody>
@@ -3881,20 +5562,47 @@ function SupportTable({
                 } : undefined}
                 tabIndex={onSelectRow ? 0 : undefined}
                 role={onSelectRow ? "button" : undefined}
-                aria-label={onSelectRow ? `${actionLabel || "Open"} ${extractReference(row.remarks)} in form` : undefined}
+                aria-label={onSelectRow ? `${actionLabel || "Open"} ${displayTransactionReference(row.remarks)} in form` : undefined}
                 aria-busy={loadingRowId === row.id}
                 className={onSelectRow ? "cursor-pointer hover:bg-accent/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary" : undefined}
               >
-                <td>{extractReference(row.remarks)}</td>
+                <td>{displayTransactionReference(row.remarks)}</td>
                 <td>{row.item?.name || "-"}{row.product_description && <small className="block text-muted-foreground">{row.product_description}</small>}</td>
                 <td className="text-right tabular-nums">{row.quantity}</td>
                 <td>{format(new Date(row.created_at), "MMM d, yyyy")}</td>
+                {showStatus && (
+                  <td>
+                    <span className={`inline-flex rounded-md border px-2 py-1 text-[11px] font-semibold ${
+                      row.display_status === "Approved"
+                        ? "border-success/30 bg-success/15 text-success"
+                        : row.display_status === "Rejected"
+                          ? "border-destructive/30 bg-destructive/15 text-destructive"
+                          : "border-warning/30 bg-warning/15 text-warning-foreground"
+                    }`}>
+                      {row.display_status || "Pending"}
+                    </span>
+                  </td>
+                )}
               </tr>
             ))}
-            {rows.length === 0 && (
+            {error && rows.length === 0 && (
+              <tr>
+                <td colSpan={showStatus ? 5 : 4} className="px-3 py-6 text-center text-destructive">
+                  Could not load records: {error}
+                </td>
+              </tr>
+            )}
+            {loading && rows.length === 0 && !error && (
+              <tr>
+                <td colSpan={showStatus ? 5 : 4} className="px-3 py-6 text-center text-muted-foreground">
+                  Loading records…
+                </td>
+              </tr>
+            )}
+            {rows.length === 0 && !loading && !error && (
               <tr>
                 <td
-                  colSpan={4}
+                  colSpan={showStatus ? 5 : 4}
                   className="px-3 py-6 text-center text-muted-foreground"
                 >
                   {empty}
@@ -4011,6 +5719,27 @@ function FormTitle({ title, subtitle }: { title: string; subtitle: string }) {
   );
 }
 
+function FlowOptionsRow({
+  title,
+  subtitle,
+  options,
+  maxPerRow = 3,
+}: {
+  title: string;
+  subtitle: string;
+  options: React.ReactNode;
+  maxPerRow?: number;
+}) {
+  return (
+    <div className="space-y-4">
+      <FormTitle title={title} subtitle={subtitle} />
+      <div className="flow-options-form">
+        <div className="flow-options-form-inner">{options}</div>
+      </div>
+    </div>
+  );
+}
+
 function FlowField({
   label,
   children,
@@ -4101,7 +5830,7 @@ function ItemLookup({
   const popupRef = useRef<HTMLDivElement | null>(null);
   const isTypingRef = useRef(false);
   const selected = items.find((item) => item.id === value);
-  const displayLabel = (item?: Item | null) => displayNameOnly ? item?.name || "" : itemLabel(item);
+  const displayLabel = (item?: Item | null) => displayNameOnly ? displayItemName(item?.name) : itemLabel(item);
   const [text, setText] = useState(() => displayLabel(selected));
   const [open, setOpen] = useState(false);
   const [activeIndex, setActiveIndex] = useState(-1);
@@ -4167,7 +5896,7 @@ function ItemLookup({
       [item.stock_number, item.barcode_value, item.qr_code_value]
         .some((code) => String(code || "").toLocaleLowerCase() === normalized),
     );
-    const byName = items.filter((item) => item.name.trim().toLocaleLowerCase() === normalized);
+    const byName = items.filter((item) => displayItemName(item.name).toLocaleLowerCase() === normalized);
     const match = byLabel.length === 1 ? byLabel[0]
       : byCode.length === 1 ? byCode[0]
         : byName.length === 1 ? byName[0] : undefined;
@@ -4196,11 +5925,11 @@ function ItemLookup({
   const normalizedName = text.trim().toLocaleLowerCase();
   const normalizedDescription = productDescription.trim().toLocaleLowerCase();
   const exactCombinationExists = items.some((item) =>
-    item.name.trim().toLocaleLowerCase() === normalizedName &&
+    displayItemName(item.name).toLocaleLowerCase() === normalizedName &&
     (item.description || "").trim().toLocaleLowerCase() === normalizedDescription,
   );
   const canAddVariant = displayNameOnly && items.some((item) =>
-    item.name.trim().toLocaleLowerCase() === normalizedName,
+    displayItemName(item.name).toLocaleLowerCase() === normalizedName,
   ) && !exactCombinationExists;
   const showAddItem = Boolean(onAddMissingItem && text.trim() && (matches.length === 0 || canAddVariant));
 
@@ -4241,19 +5970,19 @@ function ItemLookup({
           {matches.length > 0 ? (
             <div role="listbox" aria-label="Matching inventory items" className="p-1">
               {matches.map((item, index) => (
-                <div key={item.id} role="option" aria-selected={item.id === value} className={`rounded px-2.5 py-2 text-left text-sm ${index === activeIndex ? "bg-accent" : ""}`}>
+                <div key={item.id} role="option" aria-selected={item.id === value} className={`cursor-pointer rounded px-2.5 py-2 text-left text-sm ${index === activeIndex ? "bg-accent" : ""}`}>
                   <button
                     type="button"
-                    className="block w-full text-left"
+                    className="block w-full cursor-pointer text-left"
                     onMouseDown={(event) => event.preventDefault()}
                     onClick={() => { setText(displayLabel(item)); isTypingRef.current = false; onChange(item.id); setOpen(false); }}
                   >
-                    <span className="block truncate font-medium">{item.name}</span>
+                    <span className="block truncate font-medium">{displayItemName(item.name)}</span>
                     {item.description && <span className="block truncate text-xs text-muted-foreground">{item.description}</span>}
                     <span className="block truncate text-[11px] text-muted-foreground">Stock {item.stock_number || "unassigned"} · {item.unit} · {item.price_balances?.length ? `${item.price_balances.length} price identities` : peso(Number(item.acquisition_cost || 0))}</span>
                   </button>
                   {pricePicker && item.price_balances?.length ? (
-                    <div className="mt-2 space-y-1 border-t border-border pt-2" aria-label={`Available prices for ${item.name}`}>
+                    <div className="mt-2 space-y-1 border-t border-border pt-2" aria-label={`Available prices for ${displayItemName(item.name)}`}>
                       {priceGroups(item).map((group) => (
                         <button key={Math.round(group.unit_cost * 100)} type="button" className="flex min-h-11 w-full items-center justify-between gap-4 rounded-md border border-border/70 px-3 py-2 text-left text-sm hover:bg-accent" onMouseDown={(event) => event.preventDefault()} onClick={() => {
                           setText(displayLabel(item));
@@ -4366,23 +6095,20 @@ function blankLine(): Line {
   };
 }
 
-function makeFormNumber(prefix: "IAR" | "RIS", date: string) {
-  if (prefix === "RIS") return `${date}-0000001`;
-  const now = new Date();
-  const timePart = [
-    now.getHours(),
-    now.getMinutes(),
-    now.getSeconds(),
-    now.getMilliseconds(),
-  ]
-    .map((part, index) => String(part).padStart(index === 3 ? 3 : 2, "0"))
-    .join("");
-  return `${prefix}-${date}-${timePart}`;
+function makeFormNumber(prefix: "IAR" | "RIS" | "ICS", date: string) {
+  if (prefix === "RIS" || prefix === "ICS") return `${date}-0000001`;
+  return `${prefix}-${date}-0000001`;
 }
 
 function incrementRisNumber(current: string, date: string) {
   const match = current.match(/^(\d{4}-\d{2}-\d{2})-(\d+)$/);
   if (!match || match[1] !== date) return `${date}-0000002`;
+  return `${date}-${String(Number(match[2]) + 1).padStart(7, "0")}`;
+}
+
+function incrementIcsNumber(current: string, date: string) {
+  const match = current.match(/^(?:ICS-)?(\d{4}-\d{2}-\d{2})-(\d+)$/);
+  if (!match || match[1] !== date) return `${date}-0000001`;
   return `${date}-${String(Number(match[2]) + 1).padStart(7, "0")}`;
 }
 
@@ -4393,6 +6119,26 @@ async function reserveNextRisNumber(date: string) {
     });
   } catch (error) {
     console.error("Unable to reserve RIS number:", errorMessage(error));
+    return "";
+  }
+}
+
+async function reserveNextIarNumber(date: string) {
+  try {
+    return await reserveNextFormNumber({ data: { prefix: "IAR", date } });
+  } catch (error) {
+    console.error("Unable to reserve IAR number:", errorMessage(error));
+    return "";
+  }
+}
+
+async function reserveNextIcsNumber(date: string) {
+  try {
+    return await reserveNextFormNumber({
+      data: { prefix: "ICS", date },
+    });
+  } catch (error) {
+    console.error("Unable to reserve ICS number:", errorMessage(error));
     return "";
   }
 }
@@ -4451,12 +6197,12 @@ function itemDescription(item?: Item | null) {
 
 function combinedItemDescription(item?: Item | null) {
   if (!item) return "";
-  return [item.name?.trim(), item.description?.trim()].filter(Boolean).join(" — ");
+  return [displayItemName(item.name), item.description?.trim()].filter(Boolean).join(" — ");
 }
 
 function itemSearchText(item: Item): string {
   return [
-    item.name,
+    displayItemName(item.name),
     item.description || "",
     item.stock_number || "",
     item.barcode_value || "",
@@ -4492,8 +6238,8 @@ function selectedPriceLots(item?: Item | null, line?: Line) {
 function itemLabel(item?: Item | null) {
   if (!item) return "";
   return item.description?.trim()
-    ? `${item.name} — ${item.description.trim()}`
-    : item.name;
+    ? `${displayItemName(item.name)} — ${item.description.trim()}`
+    : displayItemName(item.name);
 }
 
 function isUniqueViolation(error: { code?: string; message?: string }) {
@@ -4538,11 +6284,16 @@ function getPreviewLine(
 function getStockRows(
   item: Item | undefined,
   transactions: Transaction[],
+  fundCluster?: string,
+  iarForms: IarFormRecord[] = [],
 ): StockRow[] {
   if (!item) return [];
+  const itemClusters = fundCluster ? getIarItemClusters(transactions, iarForms) : undefined;
   const itemTransactions = transactions.filter(
     (tx) =>
-      tx.item_id === item.id && (isIarTransaction(tx) || isRisTransaction(tx)),
+      tx.item_id === item.id &&
+      (isIarTransaction(tx) || isRisTransaction(tx)) &&
+      (!fundCluster || getTransactionFundCluster(tx, iarForms, itemClusters) === normalizeFundCluster(fundCluster)),
   );
   // Stock Card is a transaction ledger: start at zero and apply each receipt
   // or issue once. Using items.quantity here invents opening stock when that
@@ -4554,12 +6305,39 @@ function getStockRows(
   });
 }
 
+function getTransactionFundCluster(
+  tx: Transaction,
+  iarForms: IarFormRecord[],
+  itemClusters?: Map<string, Set<string>>,
+) {
+  const transactionCluster = normalizeFundCluster(extractFundCluster(tx.remarks));
+  if (transactionCluster) return transactionCluster;
+  if (isIarTransaction(tx)) {
+    const linkedForm = tx.source_form_id
+      ? iarForms.find((form) => form.id === tx.source_form_id)
+      : undefined;
+    const iarNo = extractReference(tx.remarks).replace(/^IAR\s*/i, "").trim();
+    const byNumber = linkedForm || iarForms.find((form) => String(form.iar_no || "").trim() === iarNo);
+    const formCluster = normalizeFundCluster(byNumber?.form_data?.fund_cluster);
+    if (formCluster) return formCluster;
+  }
+  return inferLegacyIssueCluster(itemClusters?.get(tx.item_id));
+}
+
 function getAcceptedStockItems(items: Item[], transactions: Transaction[]) {
   const acceptedItemIds = new Set(
     transactions
       .filter((tx) => tx.type === "IN" && isIarTransaction(tx))
       .map((tx) => tx.item_id),
   );
+
+  // Hosted legacy data may have IAR receipt lots without matching transaction
+  // rows. listItems derives price_balances from iar_items, so use those receipts too.
+  for (const item of items) {
+    if (item.price_balances?.some((lot) => Number(lot.quantity) > 0)) {
+      acceptedItemIds.add(item.id);
+    }
+  }
 
   // Keep accepted items that have run down to zero so the RIS picker shows them
   // as "Out of stock" instead of silently hiding them.
@@ -4586,12 +6364,29 @@ function isRisTransaction(transaction: Transaction) {
   return source === "RIS" || extractReference(transaction.remarks).startsWith("RIS ");
 }
 
+function risStatusLabel(value: unknown) {
+  const status = String(value || "pending").toLowerCase();
+  if (status === "approved" || status === "issued") return "Approved";
+  if (status === "rejected" || status === "cancelled") return "Rejected";
+  return "Pending";
+}
+
 type RsmiRow = {
   id: string;
+  itemId: string;
+  risFormId: string;
+  date: string;
   risNo: string;
+  icsNo?: string;
+  usefulLife?: string;
   responsibilityCenterCode: string;
   stockNo: string;
   item: string;
+  office: string;
+  officer?: string;
+  remarks: string;
+  movement: "issued" | "reissued" | "returned" | "disposed";
+  inventoryClassification?: Item["inventory_classification"];
   unit: string;
   quantity: number;
   unitCost: number;
@@ -4614,49 +6409,65 @@ type FlowStats = {
 };
 
 function getFlowStats(
-  transactions: Transaction[],
-  reportMonth: string,
+  iarReceiptItemCount: number,
+  risFormRecords: any[],
+  currentMonth: string,
   tab: FlowTab,
 ): FlowStats {
+  const issuedThisMonth = risFormRecords
+    .filter((form) => {
+      const status = String(form.status || "").toLowerCase();
+      if (status !== "approved" && status !== "issued") return false;
+      const issueDate = status === "issued"
+        ? form.issued_date || form.approved_date || form.created_at
+        : form.approved_date || form.issued_date || form.created_at;
+      return dateKey(issueDate) === currentMonth;
+    })
+    .reduce((sum, form) => sum + Number(form.quantity || 0), 0);
   return {
     activeStage: activeStageLabel(tab),
-    iarReceipts: transactions.filter(
-      (tx) => tx.type === "IN" && isIarTransaction(tx),
-    ).length,
-    risIssues: transactions.filter(
-      (tx) => tx.type === "OUT" && isRisTransaction(tx),
-    ).length,
-    issuedThisMonth: transactions
-      .filter(
-        (tx) =>
-          tx.type === "OUT" &&
-          isRisTransaction(tx) &&
-          dateKey(tx.created_at) === reportMonth,
-      )
-      .reduce((sum, tx) => sum + tx.quantity, 0),
+    iarReceipts: iarReceiptItemCount,
+    risIssues: risFormRecords.length,
+    issuedThisMonth,
   };
 }
 
 function activeStageLabel(tab: FlowTab) {
   if (tab === "iar") return "IAR";
   if (tab === "stock-card") return "Stock Card";
+  if (tab === "splc") return "SPLC";
   if (tab === "ris") return "RIS";
+  if (tab === "ics") return "ICS";
   if (tab === "rpci") return "RPCI";
+  if (tab === "rspi") return "RSPI";
+  if (tab === "regspi") return "RegSPI";
+  if (tab === "ppe-ledger") return "PPELC";
+  if (tab === "par") return "PAR";
+  if (tab === "ptr") return "PTR";
+  if (tab === "rpcppe") return "RPCPPE";
+  if (tab === "iirup") return "IIRUP";
+  if (tab === "rlsddp") return "RLSDDP";
+  if (tab === "rrpe") return "RRPE";
+  if (tab === "itr") return "ITR";
+  if (tab === "rpcsp") return "RPCSP";
   return "RSMI";
+}
+
+function isPpeDocumentTab(tab: FlowTab): tab is PpeDocumentType {
+  return ["ppe-ledger", "par", "ptr", "rpcppe", "iirup", "rlsddp", "rrpe", "splc", "itr", "rpcsp"].includes(tab);
 }
 
 function itemMatchesPropertyFlow(item: Item, flow: PropertyFlow) {
   if (flow === "semi-expendable") {
-    return item.inventory_classification === "semi_expendable_property";
+    return item.item_type === "material" && item.inventory_classification === "semi_expendable_property";
   }
   if (flow === "ppe") {
-    return item.inventory_classification === "ppe";
+    return item.item_type === "material" && item.inventory_classification === "ppe";
   }
-  return (
-    !item.inventory_classification ||
-    item.inventory_classification === "expendable_supply"
-  );
+  return item.item_type === "supply";
 }
+
+
 
 function getRsmiRows(
   transactions: Transaction[],
@@ -4671,7 +6482,7 @@ function getRsmiRows(
       (tx) =>
         tx.type === "OUT" &&
         isRisTransaction(tx) &&
-        (extractFundCluster(tx.remarks) || inferLegacyIssueCluster(itemClusters.get(tx.item_id))) === fundCluster &&
+        normalizeFundCluster(extractFundCluster(tx.remarks) || inferLegacyIssueCluster(itemClusters.get(tx.item_id))) === normalizeFundCluster(fundCluster) &&
         dateKey(tx.created_at) === reportMonth,
     )
     .map((tx) => {
@@ -4679,10 +6490,17 @@ function getRsmiRows(
         extractUnitCost(tx.remarks) || findLatestReceiptCost(transactions, tx);
       return {
         id: tx.id,
+        itemId: tx.item_id,
+        risFormId: tx.source_form_id || "",
+        date: tx.created_at,
         risNo: extractReference(tx.remarks),
         responsibilityCenterCode: extractResponsibilityCenter(tx.remarks),
         stockNo: tx.item?.stock_number || "",
         item: combinedItemDescription(tx.item) || "Unknown item",
+        office: extractOffice(tx.remarks),
+        remarks: extractRisLineRemark(tx.remarks),
+        movement: "issued",
+        inventoryClassification: tx.item?.inventory_classification,
         unit: tx.item?.unit || "",
         quantity: tx.quantity,
         unitCost,
@@ -4691,14 +6509,97 @@ function getRsmiRows(
     });
 }
 
+function getRegspiReissueRows(
+  transactions: Transaction[],
+  reportMonth: string,
+  fundCluster: string,
+  iarForms: IarFormRecord[],
+): RsmiRow[] {
+  const itemClusters = getIarItemClusters(transactions, iarForms);
+  return transactions
+    .filter((tx) =>
+      tx.type === "OUT" &&
+      tx.source_form_type === "RSPI" &&
+      tx.item?.inventory_classification === "semi_expendable_property" &&
+      normalizeFundCluster(extractFundCluster(tx.remarks) || inferLegacyIssueCluster(itemClusters.get(tx.item_id))) === normalizeFundCluster(fundCluster) &&
+      dateKey(tx.created_at) === reportMonth,
+    )
+    .map((tx) => {
+      const unitCost = extractUnitCost(tx.remarks) || findLatestReceiptCost(transactions, tx);
+      return {
+        id: tx.id,
+        itemId: tx.item_id,
+        risFormId: tx.source_form_id || "",
+        date: tx.created_at,
+        risNo: extractReference(tx.remarks),
+        icsNo: extractRemarkValue(tx.remarks, "ICS "),
+        responsibilityCenterCode: extractResponsibilityCenter(tx.remarks),
+        stockNo: tx.item?.stock_number || "",
+        item: combinedItemDescription(tx.item) || "Unknown item",
+        office: "",
+        officer: extractRemarkValue(tx.remarks, "Custodian:"),
+        remarks: extractRisLineRemark(tx.remarks),
+        movement: "reissued",
+        inventoryClassification: tx.item?.inventory_classification,
+        unit: tx.item?.unit || "",
+        quantity: tx.quantity,
+        unitCost,
+        amount: tx.quantity * unitCost,
+      };
+    });
+}
+
+function getRegspiAccountabilityRows(
+  events: RegspiAccountabilityEvent[],
+  reportMonth: string,
+  fundCluster: string,
+  transactions: Transaction[],
+  iarForms: IarFormRecord[],
+): RsmiRow[] {
+  const itemClusters = getIarItemClusters(transactions, iarForms);
+  const selectedCluster = normalizeFundCluster(fundCluster);
+  return events
+    .filter((event) =>
+      (event.event_type === "returned" || event.event_type === "disposed") &&
+      event.inventory_classification === "semi_expendable_property" &&
+      [...(itemClusters.get(event.item_id) || [])].some((cluster) => normalizeFundCluster(cluster) === selectedCluster) &&
+      dateKey(event.created_at) === reportMonth,
+    )
+    .map((event) => {
+      const unitCost = Number(event.acquisition_cost || 0);
+      return {
+        id: event.id,
+        itemId: event.item_id,
+        risFormId: event.ris_form_id || "",
+        date: event.created_at,
+        risNo: event.reference_no || "",
+        icsNo: "",
+        responsibilityCenterCode: "",
+        stockNo: event.stock_number || "",
+        item: [event.item_name, event.item_description].filter(Boolean).join(" — ") || "Unknown item",
+        office: event.to_custodian || event.from_custodian || "",
+        officer: event.reported_by || "",
+        remarks: event.notes || "",
+        movement: event.event_type === "returned" ? "returned" : "disposed",
+        inventoryClassification: event.inventory_classification,
+        unit: event.unit || "",
+        quantity: Number(event.quantity || 0),
+        unitCost,
+        amount: Number(event.quantity || 0) * unitCost,
+      };
+    });
+}
+
 function getIarItemIdsForCluster(
   transactions: Transaction[],
   iarForms: IarFormRecord[],
   fundCluster: string,
+  items?: Item[],
 ): Set<string> {
+  const selectedCluster = normalizeFundCluster(fundCluster);
   return new Set(
-    [...getIarItemClusters(transactions, iarForms).entries()]
-      .filter(([, clusters]) => clusters.has(fundCluster))
+    [...getIarItemClusters(transactions, iarForms, items).entries()]
+      .filter(([, clusters]) => [...clusters].some((cluster) => normalizeFundCluster(cluster) === selectedCluster))
       .map(([itemId]) => itemId),
   );
 }
@@ -4706,6 +6607,7 @@ function getIarItemIdsForCluster(
 function getIarItemClusters(
   transactions: Transaction[],
   iarForms: IarFormRecord[],
+  items?: Item[],
 ): Map<string, Set<string>> {
   const formsById = new Map<string, IarFormRecord>(
     iarForms.map((form): [string, IarFormRecord] => [form.id, form]),
@@ -4724,17 +6626,49 @@ function getIarItemClusters(
         : undefined;
       const iarNo = extractReference(tx.remarks).replace(/^IAR\s*/i, "").trim();
       const form = linkedForm || formsByNumber.get(iarNo);
-      const cluster = normalizeFundCluster(form?.form_data?.fund_cluster);
+      const cluster =
+        normalizeFundCluster(form?.form_data?.fund_cluster) ||
+        normalizeFundCluster(extractFundCluster(tx.remarks));
       if (!cluster) return;
       const clusters = itemClusters.get(tx.item_id) || new Set<string>();
       clusters.add(cluster);
       itemClusters.set(tx.item_id, clusters);
     });
+  const formsByNumberNormalized = new Map(
+    iarForms
+      .filter((form) => form.iar_no)
+      .map((form) => [String(form.iar_no).trim().toLocaleLowerCase(), form]),
+  );
+  for (const item of items || []) {
+    for (const lot of item.price_balances || []) {
+      const form = formsByNumberNormalized.get(String(lot.iar_no || "").trim().toLocaleLowerCase());
+      const cluster = normalizeFundCluster(form?.form_data?.fund_cluster);
+      if (!cluster) continue;
+      const clusters = itemClusters.get(item.id) || new Set<string>();
+      clusters.add(cluster);
+      itemClusters.set(item.id, clusters);
+    }
+  }
   return itemClusters;
 }
 
 function inferLegacyIssueCluster(clusters?: Set<string>) {
   return clusters?.size === 1 ? [...clusters][0] : "";
+}
+
+function resolveRisClusterFromLines(
+  lines: Line[],
+  itemClusters: Map<string, Set<string>>,
+): string {
+  const clusters = new Set<string>();
+  for (const line of lines) {
+    if (!line.item_id) continue;
+    const itemClusterSet = itemClusters.get(line.item_id);
+    if (itemClusterSet?.size) {
+      for (const cluster of itemClusterSet) clusters.add(cluster);
+    }
+  }
+  return clusters.size === 1 ? [...clusters][0] : "";
 }
 
 function normalizeFundCluster(value: unknown) {
@@ -4779,6 +6713,7 @@ function getRpciRows(
           (transaction) =>
             transaction.item_id === item.id &&
             (isIarTransaction(transaction) || isRisTransaction(transaction)) &&
+            getTransactionFundCluster(transaction, iarForms, itemClusters) === selectedCluster &&
             new Date(transaction.created_at).getTime() > periodEnd.getTime(),
         )
         .reduce(
@@ -4789,7 +6724,7 @@ function getRpciRows(
               : -Number(transaction.quantity)),
           0,
         );
-      const currentCardBalance = getStockRows(item, transactions).at(-1)?.balance ?? (Number(item.quantity) || 0);
+      const currentCardBalance = getStockRows(item, transactions, fundCluster, iarForms).at(-1)?.balance ?? (Number(item.quantity) || 0);
       const cardBalance = currentCardBalance - movementsAfterYear;
       const entry = entries[item.id];
       const onHand =
@@ -4811,7 +6746,7 @@ function getRpciRows(
         Number(item.acquisition_cost || 0);
       return {
         id: item.id,
-        article: item.name,
+        article: displayItemName(item.name),
         description: item.description || "",
         stockNo: item.stock_number || "",
         unit: item.unit.toUpperCase(),
@@ -4866,13 +6801,14 @@ async function createAccountabilityDocuments({
         office,
         created_by: userId,
         created_by_name: userName,
+        property_flow: "semi-expendable",
       } });
       for (const line of semiExpendable) {
         await createIcsItem({ data: {
           ics_id: ics.id,
           item_id: line.item_id,
           quantity: Number(line.quantity),
-          unit_cost: Number(line.item?.acquisition_cost || 0),
+          unit_cost: Number(line.unitCost || line.item?.acquisition_cost || 0),
           remarks: line.remarks || null,
         } });
       }
@@ -4890,13 +6826,14 @@ async function createAccountabilityDocuments({
         office,
         created_by: userId,
         created_by_name: userName,
+        property_flow: "ppe",
       } });
       for (const line of ppe) {
         await createParItem({ data: {
           par_id: par.id,
           item_id: line.item_id,
           quantity: Number(line.quantity),
-          unit_cost: Number(line.item?.acquisition_cost || 0),
+          unit_cost: Number(line.unitCost || line.item?.acquisition_cost || 0),
           remarks: line.remarks || null,
         } });
       }
@@ -4955,12 +6892,31 @@ function extractReference(remarks?: string | null) {
   return remarks.split("|")[0]?.trim() || "";
 }
 
+function displayTransactionReference(remarks?: string | null) {
+  return extractReference(remarks).replace(/^IAR\s+IAR-/i, "IAR ");
+}
+
 function extractOffice(remarks?: string | null) {
   if (!remarks) return "";
   const office = remarks
     .split("|")
     .find((part) => part.trim().startsWith("Office:"));
   return office?.replace("Office:", "").trim() || "";
+}
+
+function extractRemarkValue(remarks: string | null | undefined, prefix: string) {
+  if (!remarks) return "";
+  const part = remarks.split("|").map((value) => value.trim()).find((value) => value.startsWith(prefix));
+  return part?.slice(prefix.length).trim() || "";
+}
+
+function extractRisLineRemark(remarks?: string | null) {
+  if (!remarks) return "";
+  return remarks
+    .split("|")
+    .map((part) => part.trim())
+    .filter((part) => !/^(RIS\s|RSPI\s|ICS\s|Fund Cluster:|Office:|Responsibility Center:|Purpose:|Custodian:)/i.test(part))
+    .join(" | ");
 }
 
 function extractFundCluster(remarks?: string | null) {
@@ -5007,6 +6963,12 @@ const flowStyles = `
 .flow-input:focus{border-color:var(--color-ring);box-shadow:0 0 0 3px color-mix(in oklab,var(--color-ring) 20%,transparent)}
 .flow-scroll{overflow:auto;border:1px solid var(--color-border);border-radius:8px}
 .flow-table{width:100%;border-collapse:collapse;font-size:.875rem}
+.flow-options-form{display:block}
+.flow-options-form-inner{display:flex;flex-direction:column;gap:1rem;text-align:left}
+.flow-options-form-inner>*{break-inside:avoid;text-align:left;width:100%}
+.flow-options-form-inner .flow-input{width:100%;text-align:left}
+.form-grid-2{display:grid;grid-template-columns:1fr 1fr;gap:1rem}
+.form-grid-2>*{width:100%;break-inside:avoid;text-align:left}
 .flow-table th{background:var(--color-muted);color:var(--color-muted-foreground);font-size:.75rem;text-transform:uppercase;font-weight:700}
 .flow-table th,.flow-table td{border-bottom:1px solid var(--color-border);padding:.6rem .7rem;text-align:left;vertical-align:middle}
 .flow-table tfoot td{border-bottom:0;background:color-mix(in oklab,var(--color-muted) 55%,transparent)}
@@ -5062,11 +7024,49 @@ const flowStyles = `
 .stock-paper .stock-card th:first-child,.stock-paper .stock-card td:first-child{width:76px}
 .stock-paper .stock-card th:nth-child(2),.stock-paper .stock-card td:nth-child(2){width:110px}
 .stock-paper .stock-card th:last-child,.stock-paper .stock-card td:last-child{width:116px}
+.stock-paper .semi-expendable-card th,.stock-paper .semi-expendable-card td{border:1px solid #111}
+.stock-paper .semi-expendable-card th:first-child,.stock-paper .semi-expendable-card td:first-child{width:64px}
+.stock-paper .semi-expendable-card th:nth-child(2),.stock-paper .semi-expendable-card td:nth-child(2){width:96px}
+.stock-paper .semi-expendable-card th:nth-child(4),.stock-paper .semi-expendable-card td:nth-child(4){width:64px}
+.stock-paper .semi-expendable-card th:nth-child(3),.stock-paper .semi-expendable-card td:nth-child(3){width:58px}
+.stock-paper .semi-expendable-card th:nth-child(4),.stock-paper .semi-expendable-card td:nth-child(4){width:64px}
+.stock-paper .semi-expendable-card th:nth-child(5),.stock-paper .semi-expendable-card td:nth-child(5){width:74px}
+.stock-paper .semi-expendable-card th:nth-child(6),.stock-paper .semi-expendable-card td:nth-child(6){width:84px}
+.stock-paper .semi-expendable-card th:nth-child(7),.stock-paper .semi-expendable-card td:nth-child(7){width:58px}
+.stock-paper .semi-expendable-card th:nth-child(8),.stock-paper .semi-expendable-card td:nth-child(8){width:92px}
+.stock-paper .semi-expendable-card th:nth-child(9),.stock-paper .semi-expendable-card td:nth-child(9){width:58px}
+.stock-paper .semi-expendable-card th:nth-child(10),.stock-paper .semi-expendable-card td:nth-child(10){width:74px}
+.stock-paper .semi-expendable-card th:last-child,.stock-paper .semi-expendable-card td:last-child{width:110px}
 .ris-paper .paper-title-dark{margin-bottom:14px}
 .ris-paper .ris-grid th{font-size:10px}
 .ris-paper .signature-table td{height:31px}
 .rsmi-paper .paper-title-dark{font-size:16px}
 .rsmi-paper .rsmi-recap{margin-top:0}
+.rspi-paper{font-family:"Times New Roman",Times,serif;font-size:12px}
+.rspi-paper .paper-title-dark{font-size:16px;margin-bottom:8px}
+.rspi-paper .rspi-grid{table-layout:fixed;font-family:"Times New Roman",Times,serif;font-size:11px}
+.rspi-paper .rspi-grid th,.rspi-paper .rspi-grid td{padding:3px;line-height:1.15;overflow-wrap:anywhere}
+.rspi-paper .rspi-grid th{font-size:11px;font-weight:700}
+.rspi-paper .rspi-grid tbody tr{height:19px}
+.rspi-paper .rspi-grid tbody td{height:19px}
+.rspi-paper .rspi-footer td{height:126px!important;vertical-align:top;padding:5px 7px}
+.rspi-paper .rspi-certification{text-align:center;margin:18px 0 0}
+.rspi-paper .rspi-posted-by{height:18px;border-bottom:1px solid #bbb;margin:-5px -7px 0;padding:0 7px}
+.rspi-paper .rspi-signature-name{margin-top:34px;text-align:center;font-weight:700;text-decoration:underline;text-underline-offset:2px}
+.rspi-paper .rspi-signature-caption{margin-top:10px;text-align:center;font-size:11px;white-space:nowrap}
+.regspi-paper .paper-title-dark{font-size:16px;margin-bottom:14px}
+.regspi-paper .regspi-grid{table-layout:fixed;font-size:9px}
+.regspi-paper .regspi-grid th,.regspi-paper .regspi-grid td{padding:3px;line-height:1.2;white-space:normal;overflow-wrap:anywhere;word-break:normal}
+.regspi-paper .regspi-grid tbody tr{height:40px}
+.regspi-paper .regspi-grid tbody td{height:40px;max-height:40px;overflow:hidden}
+.regspi-paper .regspi-cell-text{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;overflow-wrap:anywhere;line-height:1.15}
+.regspi-paper .regspi-signatures-grid{table-layout:fixed;font-size:10px}
+.regspi-paper .regspi-signatures-grid td{height:108px;padding:6px 8px;vertical-align:top}
+.regspi-paper .regspi-signature-top{height:12px;line-height:16px}
+.regspi-paper .regspi-certification{text-align:center;position:relative;top:17px}
+.regspi-paper .regspi-posted-by{text-align:left;border-bottom:1px solid #bbb}
+.regspi-paper .regspi-signature-name{margin-top:37px;text-align:center;font-weight:800;text-decoration:underline;text-underline-offset:2px;line-height:14px}
+.regspi-paper .regspi-signature-caption{margin-top:8px;text-align:center;font-size:9px;line-height:12px}
 .paper-meta{display:grid;border:1px solid #111;border-bottom:0}
 .paper-meta.two{grid-template-columns:1fr 1fr}
 .paper-meta.three{grid-template-columns:1fr 1fr 1fr}
@@ -5136,6 +7136,29 @@ const flowStyles = `
 .rpci-grid th:nth-child(6),.rpci-grid th:nth-child(7){width:8%}
 .rpci-grid th:nth-child(10){width:10%}
 .rpci-signatures{display:grid;grid-template-columns:repeat(3,1fr);gap:28px;margin-top:16px}
+.ics-paper .paper-title-dark{margin-bottom:14px}
+.ics-paper .ics-header-grid td{height:26px;padding:4px}
+.ics-paper .ics-header-grid tr:first-child td{border-top:0;border-left:0;border-right:0}
+.ics-paper .ics-header-grid tr:first-child td:first-child{border-right:0}
+.ics-paper .ics-items-grid th{font-style:italic;font-size:10px;text-transform:none;background:#fff}
+.ics-paper .ics-items-grid td{height:30px}
+.ics-paper .ics-qty-col{width:64px}
+.ics-paper .ics-unit-col{width:52px}
+.ics-paper .ics-amount-col{width:auto}
+.ics-paper .ics-unitcost-col{width:72px}
+.ics-paper .ics-totalcost-col{width:78px}
+.ics-paper .ics-desc-col{min-width:200px}
+.ics-paper .ics-itemno-col{width:64px}
+.ics-paper .ics-life-col{width:90px}
+.ics-paper .ics-action-col{width:32px;min-width:32px;padding:0}
+.ics-paper .ics-qty-input{width:100%;text-align:right}
+.ics-paper .ics-signatures-grid td{padding:10px 15px}
+.ics-paper .signature-block-cell{text-align:center}
+.ics-paper .signature-label-small{font-weight:800;text-transform:uppercase;font-size:10px;margin-bottom:15px}
+.ics-paper .signature-name{border-bottom:1px solid #111;min-height:20px;margin-bottom:4px;font-weight:800}
+.ics-paper .signature-subtitle{font-size:9px;color:#555;margin-top:2px}
+.ics-paper .signature-title{font-weight:800;font-size:10px;margin-top:8px}
+.ics-paper .signature-date{border-bottom:1px solid #111;min-height:20px;margin-top:12px;font-weight:800}
 @media (max-width: 760px){
   .flow-preview-bg{padding:8px}
   .flow-paper{padding:10px}
