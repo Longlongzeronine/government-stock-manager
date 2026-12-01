@@ -1596,7 +1596,9 @@ export const listIarForms = createServerFn({ method: "GET" }).handler(
       async (sql) => await sql`
         SELECT id, iar_no, form_data FROM iar_forms ORDER BY created_at DESC
       `,
-      async () => await sbSelect(
+      // Hosted IAR forms have authenticated-only RLS. Forms Flow needs their
+      // fund-cluster metadata to match accepted IAR stock to the active cluster.
+      async () => await sbSelectService(
         "iar_forms",
         "select=id,iar_no,form_data&order=created_at.desc&limit=5000",
       ),
