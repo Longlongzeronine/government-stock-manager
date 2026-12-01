@@ -41,7 +41,9 @@ export function getRestConfig(): { url: string; key: string } | null {
     workerVar("SUPABASE_URL") ||
     workerVar("VITE_SUPABASE_URL") ||
     "";
-  const serviceKey = workerVar("SUPABASE_SERVICE_ROLE_KEY") || "";
+  const serviceKey =
+    workerVar("SUPABASE_SERVICE_ROLE_KEY") ||
+    String((import.meta as any).env?.VITE_SUPABASE_SERVICE_ROLE_KEY || "").trim();
   const anonKey =
     (import.meta as any).env?.VITE_SUPABASE_PUBLISHABLE_KEY ||
     workerVar("VITE_SUPABASE_PUBLISHABLE_KEY") ||
