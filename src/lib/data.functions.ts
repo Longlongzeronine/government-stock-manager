@@ -1,5 +1,5 @@
 import { createServerFn } from "@tanstack/react-start";
-import { assertFormAccessFromRequest, assertInventoryWriteFromRequest, getPermittedFormKeysFromRequest } from "@/lib/form-access.server";
+import { assertAuthenticatedFromRequest, assertFormAccessFromRequest, assertInventoryWriteFromRequest, getPermittedFormKeysFromRequest } from "@/lib/form-access.server";
 
 import {
   getRestConfig,
@@ -273,6 +273,7 @@ function normalizeUnit(value: unknown, itemName = "") {
 }
 
 export const listItems = createServerFn({ method: "GET" }).handler(async () => {
+  await assertAuthenticatedFromRequest();
   return withDbFallback(
     async (sql) => {
       await ensureItemCodes(sql);
@@ -374,8 +375,8 @@ export const listItems = createServerFn({ method: "GET" }).handler(async () => {
       let prices = new Map<string, { id: string; iar_no: string; unit_cost: number; quantity: number }[]>();
       try {
         const [receipts, issues] = await Promise.all([
-          sbSelect<any>("iar_items", "select=id,item_id,unit_cost,quantity,created_at,iar:iar_forms(iar_no)&order=created_at.asc&limit=10000"),
-          sbSelect<any>("transactions", "select=item_id,source_line_id,quantity,created_at&type=eq.OUT&order=created_at.asc&limit=10000"),
+          sbSelectService<any>("iar_items", "select=id,item_id,unit_cost,quantity,created_at,iar:iar_forms(iar_no)&order=created_at.asc&limit=10000"),
+          sbSelectService<any>("transactions", "select=item_id,source_line_id,quantity,created_at&type=eq.OUT&order=created_at.asc&limit=10000"),
         ]);
         prices = buildPriceBalances(receipts.map((row: any) => ({ ...row, iar_no: row.iar?.iar_no })), issues);
       } catch (error) {

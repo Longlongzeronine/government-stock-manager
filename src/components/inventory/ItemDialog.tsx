@@ -134,9 +134,11 @@ export function ItemDialog({
         <h2 className="text-xl">{editing ? "Edit item" : "Add new item"}</h2>
         <p className="text-xs text-muted-foreground">Fields match the APP-CSE 2026 template columns.</p>
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-          <Field label="Code">
-            <input className="dlg-input" placeholder="PS-DBM code (e.g. 1234-5678)" value={form.barcode_value} onChange={(event) => setForm({ ...form, barcode_value: event.target.value })} />
-          </Field>
+          {form.item_type === "supply" && (
+            <Field label="Code">
+              <input className="dlg-input" placeholder="PS-DBM code (e.g. 1234-5678)" value={form.barcode_value} onChange={(event) => setForm({ ...form, barcode_value: event.target.value })} />
+            </Field>
+          )}
           <Field label="Unit of Measure">
             <input className="dlg-input" list="item-unit-options" value={form.unit} onChange={(event) => setForm({ ...form, unit: event.target.value })} />
             <datalist id="item-unit-options"><option value="pieces" /><option value="gallon" /><option value="bottle" /><option value="pack" /><option value="box" /><option value="ream" /><option value="roll" /><option value="set" /><option value="unit" /><option value="ticket" /></datalist>

@@ -14,6 +14,17 @@ async function getRequestClient() {
   return client;
 }
 
+export async function assertAuthenticatedFromRequest() {
+  const client = await getRequestClient();
+  if (!client) {
+    const { readDeveloperSession } = await import("@/lib/developer-session.server");
+    if (await readDeveloperSession()) return;
+    throw Object.assign(new Error("Authentication required."), { statusCode: 401 });
+  }
+  const { data: { user }, error } = await client.auth.getUser();
+  if (error || !user) throw Object.assign(new Error("Authentication required."), { statusCode: 401 });
+}
+
 export async function assertFormAccessFromRequest(formKey: string, action: string) {
   const client = await getRequestClient();
   if (!client) {
