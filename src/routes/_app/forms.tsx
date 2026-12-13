@@ -28,12 +28,14 @@ import { SummaryActions } from "@/components/common/SummaryActions";
 import { FUND_CLUSTER_OPTIONS, FundClusterControl } from "@/components/common/FundClusterControl";
 import { ItemDialog } from "@/components/inventory/ItemDialog";
 import { PpeDocumentFlow, type PpeDocumentType } from "@/components/forms/PpeDocumentFlow";
+import { propertyRemarks, type PropertyUnit } from "@/lib/property-units";
 import { exportCSV } from "@/lib/export";
 import { displayItemName } from "@/lib/item-display";
 import { useAuth } from "@/contexts/AuthContext";
 import { supabase } from "@/integrations/supabase/client";
 import {
   postIar,
+  postPropertyRis,
   createIcsForm,
   createIcsItem,
   listAccountabilityEvents,
@@ -57,6 +59,7 @@ import {
   listIarLineRemarks,
   listFormPersonnelMemory,
   listItems,
+  listPropertyUnits,
   listCategories,
   listTransactionsAsc,
   rememberFormPersonnel,
@@ -103,6 +106,7 @@ type Transaction = {
   source_form_type?: "IAR" | "RIS" | string | null;
   source_form_id?: string | null;
   source_line_id?: string | null;
+  property_unit_ids?: string[] | null;
   product_description?: string | null;
   item?: Item;
   display_status?: string;
@@ -111,6 +115,7 @@ type Transaction = {
 type IarFormRecord = {
   id: string;
   iar_no?: string | null;
+  fund_cluster?: string | null;
   form_data?: { fund_cluster?: string | null } | null;
 };
 
@@ -159,6 +164,7 @@ type IcsFormRecord = {
 type RegspiAccountabilityEvent = {
   id: string;
   item_id: string;
+  property_unit_id?: string | null;
   event_type: string;
   reference_no?: string | null;
   reported_by?: string | null;
@@ -180,6 +186,7 @@ type RisFormDetails = {
   id: string;
   ris_no?: string | null;
   office?: string | null;
+  physical_location?: string | null;
   purpose?: string | null;
   requested_by?: string | null;
   approved_by?: string | null;
@@ -199,6 +206,8 @@ type RisFormDetails = {
     id?: string;
     item_id: string;
     quantity: number | string;
+    unit_cost?: number | string;
+    property_unit_ids?: string[] | null;
     remarks?: string | null;
     item?: Pick<Item, "id" | "name" | "description" | "unit" | "stock_number" | "acquisition_cost"> | null;
   }>;
@@ -215,6 +224,8 @@ type Line = {
   productDescription?: string;
   priceLotId?: string;
   priceLotIds?: string[];
+  propertyUnitIds?: string[];
+  propertyUnitNumbers?: string[];
 };
 
 type IarState = {
@@ -238,6 +249,7 @@ type IarState = {
 type RisState = {
   risNo: string;
   office: string;
+  physicalLocation: string;
   purpose: string;
   requestedBy: string;
   approvedBy: string;
@@ -432,6 +444,7 @@ function FormsFlow() {
   const [ris, setRis] = useState<RisState>({
     risNo: makeFormNumber("RIS", today),
     office: "",
+    physicalLocation: "",
     purpose: "",
     requestedBy: FORM_DEFAULTS.requestedBy,
     approvedBy: FORM_DEFAULTS.approvedBy,
@@ -637,7 +650,7 @@ function FormsFlow() {
     () => [...new Set([
       ...FUND_CLUSTER_OPTIONS,
       ...iarForms
-        .map((form) => String(form.form_data?.fund_cluster || "").trim())
+        .map((form) => String(form.fund_cluster || form.form_data?.fund_cluster || "").trim())
         .filter(Boolean),
     ])],
     [iarForms],
@@ -777,9 +790,28 @@ function FormsFlow() {
     }
     setFormsFundCluster(value);
   }
+  const { data: propertyUnits = [], refetch: refetchPropertyUnits } = useQuery({
+    queryKey: ["property-units"],
+    queryFn: () => listPropertyUnits() as Promise<PropertyUnit[]>,
+    enabled: propertyFlow !== "supplies",
+  });
   const acceptedStockItems = useMemo(
-    () => getAcceptedStockItems(stockBalanceItems, transactions).filter((item) => clusterItemIds.has(item.id)),
-    [stockBalanceItems, transactions, clusterItemIds],
+    () => getAcceptedStockItems(stockBalanceItems.map((item) => {
+      if (item.inventory_classification === "expendable_supply") return item;
+      const availableUnits = propertyUnits.filter((unit) => unit.item_id === item.id &&
+        !unit.needs_review && ["available", "returned"].includes(unit.status));
+      const lots = new Map<string, { id: string; iar_no: string; unit_cost: number; quantity: number }>();
+      for (const unit of availableUnits) {
+        if (!unit.iar_item_id) continue;
+        const lot = lots.get(unit.iar_item_id) || { id: unit.iar_item_id, iar_no: unit.iar_no || "",
+          unit_cost: Number(unit.unit_cost), quantity: 0 };
+        lot.quantity += 1;
+        lots.set(unit.iar_item_id, lot);
+      }
+      return { ...item, quantity: [...lots.values()].reduce((sum, lot) => sum + lot.quantity, 0),
+        price_balances: [...lots.values()] };
+    }), transactions).filter((item) => clusterItemIds.has(item.id)),
+    [stockBalanceItems, transactions, clusterItemIds, propertyUnits],
   );
   const stockCardItems = useMemo(
     () => getStockCardItems(stockBalanceItems, transactions).filter((item) => clusterItemIds.has(item.id)),
@@ -896,6 +928,7 @@ function FormsFlow() {
       const nextRis: RisState = {
         risNo: form.ris_no || reference,
         office: form.office || "",
+        physicalLocation: form.physical_location || "",
         purpose: form.purpose || "",
         requestedBy: form.requested_by || "",
         approvedBy: form.approved_by || "",
@@ -930,6 +963,8 @@ function FormsFlow() {
         id: line.id || createId(),
         item_id: line.item_id,
         quantity: String(line.quantity),
+        propertyUnitIds: line.property_unit_ids || [],
+        propertyUnitNumbers: (line.property_unit_ids || []).map((id: string) => propertyUnits.find((unit) => unit.id === id)?.property_number || id),
         unitCost: "",
         remarks: line.remarks || "",
         productDescription: line.item?.description || "",
@@ -975,7 +1010,9 @@ function FormsFlow() {
         id: createId(),
         item_id: line.item_id || "",
         quantity: String(line.quantity || ""),
-        unitCost: String(line.item?.acquisition_cost || ""),
+        propertyUnitIds: line.property_unit_ids || [],
+        propertyUnitNumbers: (line.property_unit_ids || []).map((id: string) => propertyUnits.find((unit) => unit.id === id)?.property_number || id),
+        unitCost: String(line.unit_cost ?? line.item?.acquisition_cost ?? ""),
         remarks: line.remarks || "",
         productDescription: line.item?.description || line.item?.name || "",
       }));
@@ -1015,7 +1052,11 @@ function FormsFlow() {
     enabled: propertyFlow === "ppe" && tab === "par",
   });
   const semiExRows = useMemo(
-    () => [
+    () => {
+      const propertyById = new Map(propertyUnits.map((unit) => [unit.id, unit]));
+      const transactionsById = new Map(transactions.map((tx) => [tx.id, tx]));
+      const eventUnitsById = new Map(regspiEvents.map((event) => [event.id, event.property_unit_id]));
+      return [
       ...rsmiRows,
       ...getRegspiReissueRows(transactions, reportMonth, activeFundCluster, iarForms),
       ...getRegspiAccountabilityRows(regspiEvents, reportMonth, activeFundCluster, transactions, iarForms),
@@ -1027,15 +1068,25 @@ function FormsFlow() {
           form.lines?.some((line) => line.item_id === row.itemId),
         );
         const linkedIcsLine = linkedIcs?.lines?.find((line) => line.item_id === row.itemId);
+        const transactionUnitIds = transactionsById.get(row.id)?.property_unit_ids || [];
+        const unitIds = transactionUnitIds.length ? transactionUnitIds :
+          eventUnitsById.get(row.id) ? [eventUnitsById.get(row.id)!] : [];
+        const numbers = unitIds.map((id) => propertyById.get(id)?.property_number || id);
+        const currentAssignments = unitIds.map((id) => propertyById.get(id)).filter((unit): unit is PropertyUnit => Boolean(unit))
+          .map((unit) => `${unit.property_number}: ${propertyRemarks(unit)}`);
         return {
           ...row,
+          stockNo: numbers.length === 1 ? numbers[0] : row.stockNo,
+          remarks: [row.remarks, numbers.length ? `Property Nos: ${numbers.join(", ")}` : "",
+            currentAssignments.length ? `Current assignment: ${currentAssignments.join("; ")}` : ""].filter(Boolean).join(" | "),
           icsNo: row.icsNo || linkedIcs?.ics_no || row.risNo,
           usefulLife: linkedIcsLine?.remarks?.trim() || "",
           office: linkedIcs?.office || row.office,
           officer: linkedIcs?.custodian_name || row.officer || "",
         };
-      }),
-    [rsmiRows, transactions, reportMonth, activeFundCluster, iarForms, regspiIcsForms, regspiEvents],
+      });
+    },
+    [rsmiRows, transactions, reportMonth, activeFundCluster, iarForms, regspiIcsForms, regspiEvents, propertyUnits],
   );
   const rpciRows = useMemo(
     () =>
@@ -1063,6 +1114,10 @@ function FormsFlow() {
       queryClient.invalidateQueries({ queryKey: ["iar-forms"] }),
       queryClient.invalidateQueries({ queryKey: ["iar-receipt-items", "forms-flow"] }),
       queryClient.invalidateQueries({ queryKey: ["iar-line-remarks"] }),
+      queryClient.invalidateQueries({ queryKey: ["property-units"] }),
+      queryClient.invalidateQueries({ queryKey: ["ics-forms"] }),
+      queryClient.invalidateQueries({ queryKey: ["par-forms"] }),
+      queryClient.invalidateQueries({ queryKey: ["ppe-documents"] }),
     ]);
   }
 
@@ -1172,6 +1227,7 @@ function FormsFlow() {
         ...current,
         risNo: nextRisNo,
         office: "",
+        physicalLocation: "",
         purpose: "",
         requestedDate: today,
         approvedDate: today,
@@ -1246,6 +1302,22 @@ function FormsFlow() {
         );
       }
     }
+    const selectedPhysicalIds = new Set<string>();
+    for (const line of validLines) {
+      const item = acceptedStockItems.find((candidate: Item) => candidate.id === line.item_id);
+      if (!item || item.inventory_classification === "expendable_supply") continue;
+      const ids = line.propertyUnitIds || [];
+      const lots = selectedPriceLots(item, line);
+      if (!Number.isInteger(Number(line.quantity)) || ids.length !== Number(line.quantity))
+        return toast.error(`Select ${line.quantity} distinct physical properties for ${displayItemName(item.name)}.`);
+      for (const id of ids) {
+        const unit = propertyUnits.find((entry) => entry.id === id);
+        if (!unit || unit.item_id !== item.id || !["available", "returned"].includes(unit.status) || unit.needs_review
+          || (lots.length > 0 && !lots.some((lot) => lot.id === unit.iar_item_id)) || selectedPhysicalIds.has(id))
+          return toast.error("A selected property is unavailable, from a different IAR lot, or selected twice.");
+        selectedPhysicalIds.add(id);
+      }
+    }
 
     setSaving(true);
     let risRecord: any;
@@ -1254,27 +1326,32 @@ function FormsFlow() {
       setSaving(false);
       return toast.error("Could not reserve the next RIS number. Try again.");
     }
+    const risPayload = {
+      ris_no: postedRisNo, fund_cluster: risFundCluster, office: ris.office,
+      physical_location: ris.physicalLocation || null, purpose: ris.purpose || null,
+      requested_by: ris.requestedBy || null, approved_by: ris.approvedBy || null,
+      issued_by: ris.issuedBy || null, received_by: ris.receivedBy || null,
+      approved_date: ris.approvedDate || null, issued_date: ris.issuedDate || null,
+      verification_token: ris.verificationToken, verification_code: ris.verificationCode,
+      document_version: 1, verification_status: "issued", property_flow: propertyFlow,
+      status: "pending", verification_published_at: new Date().toISOString(),
+      created_by: user?.id, created_by_name: userName,
+    };
     try {
-      risRecord = await createRisForm({ data: {
-        ris_no: postedRisNo,
-        office: ris.office,
-        purpose: ris.purpose || null,
-        requested_by: ris.requestedBy || null,
-        approved_by: ris.approvedBy || null,
-        issued_by: ris.issuedBy || null,
-        received_by: ris.receivedBy || null,
-        approved_date: ris.approvedDate || null,
-        issued_date: ris.issuedDate || null,
-        verification_token: ris.verificationToken,
-        verification_code: ris.verificationCode,
-        document_version: 1,
-        verification_status: "issued",
-        property_flow: propertyFlow,
-        status: "pending",
-        verification_published_at: new Date().toISOString(),
-        created_by: user?.id,
-        created_by_name: userName,
-      } });
+      if (propertyFlow === "supplies") risRecord = await createRisForm({ data: risPayload });
+      else {
+        const segments = validLines.flatMap((line) => {
+          const item = acceptedStockItems.find((candidate: Item) => candidate.id === line.item_id);
+          return selectedPriceLots(item, line).flatMap((lot) => {
+            const ids = (line.propertyUnitIds || []).filter((id) => propertyUnits.some((unit) => unit.id === id && unit.iar_item_id === lot.id));
+            return ids.length ? [{ item_id: line.item_id, quantity: ids.length, unit_cost: Number(lot.unit_cost),
+              source_line_id: lot.id, property_unit_ids: ids, remarks: line.remarks || null }] : [];
+          });
+        });
+        if (segments.reduce((sum, line) => sum + line.quantity, 0) !== validLines.reduce((sum, line) => sum + Number(line.quantity), 0))
+          throw new Error("Select the IAR price lot for every physical property.");
+        risRecord = await postPropertyRis({ data: { property_flow: propertyFlow, form: risPayload, segments } });
+      }
     } catch (error) {
       if (isUniqueViolation(error as { code?: string; message?: string })) {
         const nextRisNo =
@@ -1289,6 +1366,7 @@ function FormsFlow() {
       return toast.error(errorMessage(error));
     }
 
+    if (propertyFlow === "supplies") {
     const issuedLines: Array<Line & { item?: Item }> = [];
 
     for (const line of validLines) {
@@ -1299,10 +1377,13 @@ function FormsFlow() {
       try {
         const selectedLots = selectedPriceLots(item, line);
         const lotsToIssue = selectedLots.length ? selectedLots : item?.price_balances?.length ? [item.price_balances[0]] : [null];
+        const isProperty = item?.inventory_classification !== "expendable_supply";
         let remainingQty = Number(line.quantity);
         for (const lot of lotsToIssue) {
           if (remainingQty <= 0) break;
-          const issuedQty = lot ? Math.min(remainingQty, Number(lot.quantity) || 0) : remainingQty;
+          const unitIds = isProperty ? (line.propertyUnitIds || []).filter((id) =>
+            propertyUnits.some((unit) => unit.id === id && unit.iar_item_id === lot?.id)) : [];
+          const issuedQty = isProperty ? unitIds.length : lot ? Math.min(remainingQty, Number(lot.quantity) || 0) : remainingQty;
           if (issuedQty <= 0) continue;
           const tx = await createTransaction({ data: {
             item_id: line.item_id,
@@ -1314,6 +1395,7 @@ function FormsFlow() {
             property_flow: propertyFlow,
             source_form_id: risRecord.id,
             source_line_id: lot?.id || null,
+            property_unit_ids: isProperty ? unitIds : null,
             remarks: [
             `RIS ${postedRisNo}`,
             `Fund Cluster: ${risFundCluster}`,
@@ -1333,6 +1415,7 @@ function FormsFlow() {
             unit_cost: Number(lot?.unit_cost ?? item?.acquisition_cost ?? 0),
             remarks: line.remarks || null,
             transaction_id: tx.id,
+            property_unit_ids: isProperty ? unitIds : null,
           } });
           remainingQty -= issuedQty;
         }
@@ -1359,6 +1442,7 @@ function FormsFlow() {
       setSaving(false);
       return toast.error(accountabilityError);
     }
+    }
 
     await Promise.all([
       rememberPersonnel("ris_requested_by", ris.requestedBy),
@@ -1379,6 +1463,7 @@ function FormsFlow() {
       ...ris,
       risNo: nextRisNo,
       office: "",
+      physicalLocation: "",
       purpose: "",
       requestedDate: today,
       approvedDate: today,
@@ -1398,6 +1483,9 @@ function FormsFlow() {
     setIcsValidationAttempted(true);
     if (!ics.icsNo.trim()) return toast.error("ICS number is required.");
     const validLines = icsLines.filter((line) => line.item_id && Number(line.quantity) > 0);
+    if (propertyFlow === "semi-expendable" && validLines.some((line) =>
+      (line.propertyUnitIds || []).length !== Number(line.quantity)))
+      return toast.error("Load an issued RIS so each ICS line includes its physical property numbers.");
     if (validLines.length === 0) return toast.error("Add at least one item to the ICS.");
     if (validLines.length !== icsLines.length) {
       const startedButEmpty = icsLines.filter((line) => line.item_id || line.quantity.trim() || line.unitCost.trim());
@@ -1424,6 +1512,7 @@ function FormsFlow() {
           quantity: Number(line.quantity),
           unit_cost: Number(line.unitCost || 0),
           remarks: line.remarks || null,
+          property_unit_ids: line.propertyUnitIds || null,
         } });
       }
     } catch (error) {
@@ -1476,6 +1565,7 @@ function FormsFlow() {
       setRis({
         risNo: nextRisNo,
         office: "",
+        physicalLocation: "",
         purpose: "",
         requestedBy: FORM_DEFAULTS.requestedBy,
         approvedBy: FORM_DEFAULTS.approvedBy,
@@ -1697,6 +1787,7 @@ function FormsFlow() {
                 orientation={orientation}
                 zoom={zoom}
                 items={items}
+                propertyUnits={propertyUnits}
                 movements={transactions}
                 iarForms={iarForms}
                 fundClusterOptions={iarFundClusterOptions.length ? iarFundClusterOptions : undefined}
@@ -1708,6 +1799,7 @@ function FormsFlow() {
                 onRefresh={() => {
                   void refetchPpeDocuments();
                   void refetchPpeParForms();
+                  void refetchPropertyUnits();
                   void refreshFlow();
                 }}
               />
@@ -2362,7 +2454,7 @@ function EntryPanel({
   risLines: Line[];
   setRisLines: (lines: Line[]) => void;
   ics: IcsState;
-  setIcs: (state: IcsState) => void;
+  setIcs: React.Dispatch<React.SetStateAction<IcsState>>;
   icsLines: Line[];
   setIcsLines: (lines: Line[]) => void;
   icsFundCluster: string;
@@ -2499,6 +2591,10 @@ function EntryPanel({
                 onChange={(e) => setRis({ ...ris, office: e.target.value })}
               />
             </FlowField>
+            {propertyFlow !== "supplies" && <FlowField label="Physical location / room">
+              <input className="flow-input" placeholder="e.g. Accounting Office, Room 203"
+                value={ris.physicalLocation} onChange={(event) => setRis({ ...ris, physicalLocation: event.target.value })} />
+            </FlowField>}
             <FlowField label="Requested By">
               <PersonnelInput
                 className="flow-input"
@@ -2561,6 +2657,7 @@ function EntryPanel({
           lines={risLines}
           onLines={setRisLines}
           checkStock
+          propertyFlow={propertyFlow}
           remarksByItem={risRemarksByItem}
           emptyMessage="Post an IAR receipt first before issuing items through RIS."
         />
@@ -3893,7 +3990,7 @@ function IcsPaper({
                     </div>
                   )}
                 </td>
-                <td>{item?.stock_number || ""}</td>
+                <td>{previewLine?.propertyUnitNumbers?.length ? previewLine.propertyUnitNumbers.join(", ") : item?.stock_number || ""}</td>
                 <td>
                   {editable ? (
                     <input
@@ -4149,15 +4246,17 @@ function RisPaper({
                 </td>
                 <td>
                   {editable && sourceLine ? (
-                    <input
-                      className="paper-cell-control"
-                      value={sourceLine.remarks}
-                      onChange={(e) =>
-                        updateLine(sourceLine.id, { remarks: e.target.value })
-                      }
-                    />
+                    <>
+                      {sourceLine.propertyUnitNumbers?.length ? <small>Property Nos: {sourceLine.propertyUnitNumbers.join(", ")}</small> : null}
+                      <input
+                        className="paper-cell-control"
+                        value={sourceLine.remarks}
+                        onChange={(e) => updateLine(sourceLine.id, { remarks: e.target.value })}
+                      />
+                    </>
                   ) : (
-                    previewLine?.remarks || (previewLine ? "For issuance" : "")
+                    [previewLine?.propertyUnitNumbers?.length ? `Property Nos: ${previewLine.propertyUnitNumbers.join(", ")}` : "",
+                      previewLine?.remarks || (previewLine ? "For issuance" : "")].filter(Boolean).join(" | ")
                   )}
                 </td>
                 {editable && (
@@ -5045,6 +5144,11 @@ function LineEditor({
   propertyFlow?: PropertyFlow;
 }) {
   const queryClient = useQueryClient();
+  const { data: propertyUnits = [] } = useQuery({
+    queryKey: ["property-units"],
+    queryFn: () => listPropertyUnits() as Promise<PropertyUnit[]>,
+    enabled: checkStock && propertyFlow !== "supplies",
+  });
   const [itemToAdd, setItemToAdd] = useState<{ lineId: string; name: string; description: string } | null>(null);
   const { data: categories = [] } = useQuery({
     queryKey: ["categories"],
@@ -5128,6 +5232,8 @@ function LineEditor({
                       const firstGroup = priceGroups(selected)[0];
                       updateLine(line.id, {
                         item_id: itemId,
+                        propertyUnitIds: [],
+                        propertyUnitNumbers: [],
                         priceLotId: firstGroup?.lots[0]?.id || "",
                         priceLotIds: firstGroup?.lots.map((lot) => lot.id) || [],
                         remarks: remarksForItemChange(line, itemId),
@@ -5140,6 +5246,8 @@ function LineEditor({
                     pricePicker={checkStock}
                     onSelectPrice={checkStock ? (itemId, lots, unitCost) => updateLine(line.id, {
                       item_id: itemId,
+                      propertyUnitIds: [],
+                      propertyUnitNumbers: [],
                       priceLotId: lots[0]?.id || "",
                       priceLotIds: lots.map((lot) => lot.id),
                       unitCost: String(unitCost),
@@ -5148,6 +5256,34 @@ function LineEditor({
                     }) : undefined}
                     placeholder="Type item name or description"
                   />
+                  {checkStock && item?.inventory_classification !== "expendable_supply" && item && propertyFlow !== "supplies" && (
+                    <div className="mt-2 max-h-36 overflow-y-auto rounded border border-border p-2 text-xs" aria-label="Select physical properties">
+                      <div className="mb-1 font-semibold">Physical properties ({line.propertyUnitIds?.length || 0} selected)</div>
+                      {propertyUnits.filter((unit) => unit.item_id === item.id
+                        && (!selectedLots.length || selectedLots.some((lot) => lot.id === unit.iar_item_id))
+                        && ["available", "returned"].includes(unit.status)
+                        && !unit.needs_review
+                        && !lines.some((other) => other.id !== line.id && other.propertyUnitIds?.includes(unit.id)))
+                        .map((unit) => (
+                          <label key={unit.id} className="flex items-center gap-2 py-1">
+                            <input type="checkbox" checked={line.propertyUnitIds?.includes(unit.id) || false}
+                              onChange={(event) => {
+                                const next = event.target.checked
+                                  ? [...(line.propertyUnitIds || []), unit.id]
+                                  : (line.propertyUnitIds || []).filter((id) => id !== unit.id);
+                                updateLine(line.id, { propertyUnitIds: next,
+                                  propertyUnitNumbers: next.map((id) => propertyUnits.find((entry) => entry.id === id)?.property_number || id),
+                                  quantity: String(next.length) });
+                              }} />
+                            <span>{unit.property_number}</span>
+                            <span className="text-muted-foreground">₱{Number(unit.unit_cost).toFixed(2)}</span>
+                          </label>
+                        ))}
+                      {propertyUnits.some((unit) => unit.item_id === item.id && unit.needs_review) && (
+                        <p className="mt-1 text-amber-700">Historical units must be reconciled in a property form before issuance.</p>
+                      )}
+                    </div>
+                  )}
                 </td>
                 {showProductDescription && (
                   <td>
@@ -6318,7 +6454,7 @@ function getTransactionFundCluster(
       : undefined;
     const iarNo = extractReference(tx.remarks).replace(/^IAR\s*/i, "").trim();
     const byNumber = linkedForm || iarForms.find((form) => String(form.iar_no || "").trim() === iarNo);
-    const formCluster = normalizeFundCluster(byNumber?.form_data?.fund_cluster);
+    const formCluster = normalizeFundCluster(byNumber?.fund_cluster || byNumber?.form_data?.fund_cluster);
     if (formCluster) return formCluster;
   }
   return inferLegacyIssueCluster(itemClusters?.get(tx.item_id));
@@ -6627,7 +6763,7 @@ function getIarItemClusters(
       const iarNo = extractReference(tx.remarks).replace(/^IAR\s*/i, "").trim();
       const form = linkedForm || formsByNumber.get(iarNo);
       const cluster =
-        normalizeFundCluster(form?.form_data?.fund_cluster) ||
+        normalizeFundCluster(form?.fund_cluster || form?.form_data?.fund_cluster) ||
         normalizeFundCluster(extractFundCluster(tx.remarks));
       if (!cluster) return;
       const clusters = itemClusters.get(tx.item_id) || new Set<string>();
@@ -6642,7 +6778,7 @@ function getIarItemClusters(
   for (const item of items || []) {
     for (const lot of item.price_balances || []) {
       const form = formsByNumberNormalized.get(String(lot.iar_no || "").trim().toLocaleLowerCase());
-      const cluster = normalizeFundCluster(form?.form_data?.fund_cluster);
+      const cluster = normalizeFundCluster(form?.fund_cluster || form?.form_data?.fund_cluster);
       if (!cluster) continue;
       const clusters = itemClusters.get(item.id) || new Set<string>();
       clusters.add(cluster);
@@ -6810,6 +6946,7 @@ async function createAccountabilityDocuments({
           quantity: Number(line.quantity),
           unit_cost: Number(line.unitCost || line.item?.acquisition_cost || 0),
           remarks: line.remarks || null,
+          property_unit_ids: line.propertyUnitIds || null,
         } });
       }
     } catch (error) {
@@ -6835,6 +6972,7 @@ async function createAccountabilityDocuments({
           quantity: Number(line.quantity),
           unit_cost: Number(line.unitCost || line.item?.acquisition_cost || 0),
           remarks: line.remarks || null,
+          property_unit_ids: line.propertyUnitIds || null,
         } });
       }
     } catch (error) {

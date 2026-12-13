@@ -241,6 +241,20 @@ export async function ensureSchema() {
       ADD COLUMN IF NOT EXISTS source_line_id TEXT DEFAULT NULL,
       ADD COLUMN IF NOT EXISTS product_description TEXT DEFAULT NULL;
 
+    CREATE OR REPLACE FUNCTION apply_stock_transaction() RETURNS TRIGGER AS $$
+    BEGIN
+      IF NEW.type = 'IN' THEN
+        UPDATE items SET quantity = quantity + NEW.quantity WHERE id = NEW.item_id;
+      ELSIF NEW.type = 'OUT' THEN
+        UPDATE items SET quantity = greatest(quantity - NEW.quantity, 0) WHERE id = NEW.item_id;
+      END IF;
+      RETURN NEW;
+    END;
+    $$ LANGUAGE plpgsql;
+    DROP TRIGGER IF EXISTS apply_stock_transaction_after_insert ON transactions;
+    CREATE TRIGGER apply_stock_transaction_after_insert AFTER INSERT ON transactions
+      FOR EACH ROW EXECUTE FUNCTION apply_stock_transaction();
+
     CREATE TABLE IF NOT EXISTS audit_logs (
       id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
       actor_id TEXT DEFAULT NULL,
@@ -450,6 +464,8 @@ export async function ensureSchema() {
       remarks TEXT DEFAULT NULL,
       created_at TIMESTAMPTZ NOT NULL DEFAULT now()
     );
+    ALTER TABLE ics_forms ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'issued';
+    ALTER TABLE ics_forms ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT now();
 
     CREATE TABLE IF NOT EXISTS par_forms (
       id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -471,6 +487,8 @@ export async function ensureSchema() {
       remarks TEXT DEFAULT NULL,
       created_at TIMESTAMPTZ NOT NULL DEFAULT now()
     );
+    ALTER TABLE par_forms ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'issued';
+    ALTER TABLE par_forms ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT now();
 
     -- Indexes
     CREATE INDEX IF NOT EXISTS idx_items_name ON items(name);
@@ -495,6 +513,13 @@ export async function ensureSchema() {
   `;
 
   await s.unsafe(migration);
+  // Keep the local database on the same property schema as hosted Supabase.
+  // The final RLS policies use auth.uid(), which is hosted-only.
+  const propertyMigration = readFileSync(
+    "supabase/migrations/20261213000000_individual_property_units.sql",
+    "utf8",
+  ).split("alter table public.property_units enable row level security;")[0];
+  await s.unsafe(propertyMigration);
   return true;
 }
 

@@ -1,13 +1,18 @@
 import { useEffect, useMemo, useState } from "react";
-import { Check, Clock3, Plus, Save, Trash2 } from "lucide-react";
+import { useQuery } from "@tanstack/react-query";
+import { Check, Clock3, Download, Plus, Save, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import { FundClusterControl } from "@/components/common/FundClusterControl";
 import {
   approvePpeDocument,
+  listPropertyUnitEvents,
   reserveNextFormNumber,
   savePpeDocument,
+  updatePropertyUnit,
 } from "@/lib/data.functions";
 import { displayItemName } from "@/lib/item-display";
+import { exportCSV } from "@/lib/export";
+import { propertyRemarks, type PropertyUnit } from "@/lib/property-units";
 
 export type PpeDocumentType =
   | "ppe-ledger"
@@ -43,16 +48,28 @@ type PpeMovement = {
   source_form_type?: string | null;
   source_form_id?: string | null;
   source_form_no?: string | null;
+  event_type?: string;
+};
+
+type PropertyUnitEvent = {
+  id: string;
+  property_unit_id: string;
+  event_type: string;
+  source_form_type?: string | null;
+  notes?: string | null;
+  created_at: string;
 };
 
 type PpeIarForm = {
   id: string;
   iar_no?: string | null;
+  fund_cluster?: string | null;
   form_data?: { fund_cluster?: string | null } | null;
 };
 
 type PpeRow = {
   itemId: string;
+  propertyUnitId?: string;
   quantity: string;
   physicalCount: string;
   acquiredDate: string;
@@ -94,6 +111,7 @@ type ParFormRecord = {
     item_id: string;
     quantity: number | string;
     unit_cost: number | string;
+    property_unit_ids?: string[] | null;
     remarks?: string | null;
     item?: PpeItem | null;
   }>;
@@ -165,6 +183,7 @@ const numberFor = (type: PpeDocumentType, date = today()) =>
     : `0001-${date.slice(5, 7)}-${date.slice(0, 4)}`;
 const blankRow = (itemId = ""): PpeRow => ({
   itemId,
+  propertyUnitId: "",
   quantity: "1",
   physicalCount: "",
   acquiredDate: "",
@@ -220,6 +239,7 @@ const FIELD_SETS: Record<
       label: "To accountable officer / agency / fund cluster",
     },
     { key: "toOffice", label: "Receiving office" },
+    { key: "toLocation", label: "Receiving room / site" },
     {
       key: "transferType",
       label: "Transfer type",
@@ -297,6 +317,8 @@ const FIELD_SETS: Record<
     { key: "fundCluster", label: "Fund cluster" },
     { key: "fromAccountableOfficer", label: "From accountable officer / agency / fund cluster" },
     { key: "toAccountableOfficer", label: "To accountable officer / agency / fund cluster" },
+    { key: "toOffice", label: "Receiving office" },
+    { key: "toLocation", label: "Receiving room / site" },
     { key: "transferType", label: "Transfer type", kind: "select", options: ["Donation", "Relocate", "Reassignment", "Others"] },
     { key: "reasonForTransfer", label: "Reason for transfer" },
     { key: "approvedBy", label: "Approved by" },
@@ -467,6 +489,7 @@ export function PpeDocumentFlow({
   orientation,
   zoom,
   items,
+  propertyUnits,
   movements = [],
   iarForms = [],
   fundClusterOptions,
@@ -482,6 +505,7 @@ export function PpeDocumentFlow({
   orientation: "portrait" | "landscape";
   zoom: number;
   items: PpeItem[];
+  propertyUnits: PropertyUnit[];
   movements?: PpeMovement[];
   iarForms?: PpeIarForm[];
   fundClusterOptions?: readonly string[];
@@ -492,10 +516,22 @@ export function PpeDocumentFlow({
   userName: string;
   onRefresh: () => void;
 }) {
+  const classification = propertyFlow === "semi-expendable" ? "semi_expendable_property" : "ppe";
+  const classifiedItemIds = useMemo(() => new Set(propertyUnits.filter((unit) =>
+    unit.inventory_classification === classification).map((unit) => unit.item_id)), [propertyUnits, classification]);
   const ppeItems = useMemo(
-    () => items.filter((item) => item.inventory_classification === (propertyFlow === "semi-expendable" ? "semi_expendable_property" : "ppe")),
-    [items, propertyFlow],
+    () => items.filter((item) => item.inventory_classification === classification || classifiedItemIds.has(item.id)),
+    [items, classifiedItemIds, classification],
   );
+  const ppeUnits = useMemo(() => propertyUnits.filter((unit) => unit.inventory_classification ===
+    classification), [propertyUnits, classification]);
+  const itemNameById = useMemo(() => new Map(ppeItems.map((item) => [item.id, item.name])), [ppeItems]);
+  const reportRows = () => ppeUnits.filter((unit) => !unit.fund_cluster ||
+    normalizeFundCluster(unit.fund_cluster) === normalizeFundCluster(fields.fundCluster)).map((unit) => ({
+    ...blankRow(unit.item_id), propertyUnitId: unit.id, propertyNo: unit.property_number,
+    quantity: "1", unitCost: String(unit.unit_cost), acquiredDate: unit.acquired_at.slice(0, 10),
+    remarks: propertyRemarks(unit),
+  }));
   const [recordId, setRecordId] = useState("");
   const [docNo, setDocNo] = useState(() => numberFor(type));
   const [date, setDate] = useState(today());
@@ -519,7 +555,7 @@ export function PpeDocumentFlow({
         ?.replace(/^\s*Fund Cluster:/i, "")
         .trim();
       const fundCluster =
-        normalizeFundCluster(linkedForm?.form_data?.fund_cluster) ||
+        normalizeFundCluster(linkedForm?.fund_cluster || linkedForm?.form_data?.fund_cluster) ||
         normalizeFundCluster(remarkCluster);
       if (!fundCluster) continue;
       const itemClusters = clusters.get(movement.item_id) || new Set<string>();
@@ -530,20 +566,21 @@ export function PpeDocumentFlow({
   }, [iarForms, movements]);
   const selectableItems = useMemo(() => {
     const fundCluster = normalizeFundCluster(fields.fundCluster);
-    return ppeItems.filter((item) => itemFundClusters.get(item.id)?.has(fundCluster));
-  }, [ppeItems, fields.fundCluster, itemFundClusters]);
+    const unitItemIds = new Set(ppeUnits.filter((unit) => !unit.fund_cluster ||
+      normalizeFundCluster(unit.fund_cluster) === fundCluster).map((unit) => unit.item_id));
+    return ppeItems.filter((item) => itemFundClusters.get(item.id)?.has(fundCluster) || unitItemIds.has(item.id));
+  }, [ppeItems, ppeUnits, fields.fundCluster, itemFundClusters]);
 
   const [rows, setRows] = useState<PpeRow[]>(() =>
     ["rpcppe", "rpcsp"].includes(type)
-      ? ppeItems.map((item) => ({
-          ...blankRow(item.id),
-          quantity: String(item.quantity),
-          propertyNo: item.stock_number || "",
-          unitCost: String(item.acquisition_cost || 0),
-        }))
+      ? reportRows()
       : [blankRow((type === "par" ? selectableItems[0] : ppeItems[0])?.id || "")],
   );
   const [busy, setBusy] = useState(false);
+  const [editingUnitId, setEditingUnitId] = useState("");
+  const [unitQuery, setUnitQuery] = useState("");
+  const [unitDraft, setUnitDraft] = useState({ property_number: "", status: "available",
+    custodian_name: "", office: "", physical_location: "" });
   const [savedStatus, setSavedStatus] =
     useState<PpeDocument["status"]>("draft");
   const [reserveNonce, setReserveNonce] = useState(0);
@@ -553,35 +590,18 @@ export function PpeDocumentFlow({
 
   useEffect(() => {
     if (recordId || ppeItems.length === 0) return;
-    if (["rpcppe", "rpcsp"].includes(type) && (rows.length === 0 || (rows.length === 1 && !rows[0]?.itemId))) {
-      setRows(
-        ppeItems.map((item) => ({
-          ...blankRow(item.id),
-          quantity: String(item.quantity),
-          propertyNo: item.stock_number || "",
-          unitCost: String(item.acquisition_cost || 0),
-        })),
-      );
-    } else if (["ppe-ledger", "splc"].includes(type) && !rows[0]?.itemId) {
+    if (["ppe-ledger", "splc"].includes(type) && !rows[0]?.itemId) {
       setRows([blankRow(ppeItems[0].id)]);
     }
   }, [type, ppeItems, recordId, rows]);
 
   useEffect(() => {
-    if (type !== "rpcsp" || ppeItems.length === 0) return;
+    if (!["rpcppe", "rpcsp"].includes(type) || recordId) return;
     setRows((current) => {
-      const existingIds = new Set(current.map((row) => row.itemId));
-      const missingRows = ppeItems
-        .filter((item) => !existingIds.has(item.id))
-        .map((item) => ({
-          ...blankRow(item.id),
-          quantity: String(item.quantity),
-          propertyNo: item.stock_number || "",
-          unitCost: String(item.acquisition_cost || 0),
-        }));
-      return missingRows.length ? [...current, ...missingRows] : current;
+      const currentById = new Map(current.map((row) => [row.propertyUnitId, row]));
+      return reportRows().map((row) => ({ ...row, physicalCount: currentById.get(row.propertyUnitId)?.physicalCount || "" }));
     });
-  }, [type, ppeItems, recordId]);
+  }, [type, ppeUnits, recordId, fields.fundCluster]);
 
   useEffect(() => {
     if (
@@ -647,12 +667,7 @@ export function PpeDocumentFlow({
     setReserveNonce((value) => value + 1);
     setRows(
       ["rpcppe", "rpcsp"].includes(type)
-        ? ppeItems.map((item) => ({
-            ...blankRow(item.id),
-            quantity: String(item.quantity),
-            propertyNo: item.stock_number || "",
-            unitCost: String(item.acquisition_cost || 0),
-          }))
+        ? reportRows()
         : [blankRow(ppeItems[0]?.id || "")],
     );
   }
@@ -689,15 +704,37 @@ export function PpeDocumentFlow({
     setFields(nextFields);
     setSavedStatus(par.status === "cancelled" ? "cancelled" : "approved");
     setRows(
-      par.lines.map((line) => ({
-        ...blankRow(line.item_id),
-        quantity: String(line.quantity || 1),
-        unitCost: String(line.unit_cost || line.item?.acquisition_cost || 0),
-        propertyNo: line.item?.stock_number || "",
-        remarks: line.remarks || "",
-        acquiredDate: createdDate,
+      par.lines.flatMap((line) => (line.property_unit_ids?.length ? line.property_unit_ids : [""]).map((id) => {
+        const unit = ppeUnits.find((candidate) => candidate.id === id);
+        return { ...blankRow(line.item_id), propertyUnitId: id,
+          quantity: id ? "1" : String(line.quantity || 1),
+          unitCost: String(unit?.unit_cost || line.unit_cost || line.item?.acquisition_cost || 0),
+          propertyNo: unit?.property_number || line.item?.stock_number || "",
+          remarks: line.remarks || (unit ? propertyRemarks(unit) : ""),
+          acquiredDate: unit?.acquired_at.slice(0, 10) || createdDate };
       })),
     );
+  }
+
+  function editUnit(unit: PropertyUnit) {
+    setEditingUnitId(unit.id);
+    setUnitDraft({ property_number: unit.property_number, status: unit.status,
+      custodian_name: unit.custodian_name || "", office: unit.office || "",
+      physical_location: unit.physical_location || "" });
+  }
+
+  async function saveUnit() {
+    setBusy(true);
+    try {
+      await updatePropertyUnit({ data: { id: editingUnitId, ...unitDraft } });
+      setEditingUnitId("");
+      onRefresh();
+      toast.success("Physical property updated.");
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Unable to update property.");
+    } finally {
+      setBusy(false);
+    }
   }
 
   async function save(approve = false) {
@@ -705,13 +742,20 @@ export function PpeDocumentFlow({
       return toast.error("You do not have permission to change forms.");
     if (!docNo.trim()) return toast.error("Enter form number before saving.");
     const filled = rows.filter((row) => row.itemId && selectableItems.some((item) => item.id === row.itemId));
+    if (["par", "ptr", "iirup", "rlsddp", "rrpe", "itr"].includes(type) &&
+      filled.some((row) => !row.propertyUnitId || Number(row.quantity) !== 1))
+      return toast.error("Select one specific physical property on each row.");
+    if (new Set(filled.map((row) => row.propertyUnitId).filter(Boolean)).size !== filled.length)
+      return toast.error("The same property cannot appear twice on this form.");
     if (
       ["par", "ptr", "iirup", "rlsddp", "rrpe", "itr"].includes(type) &&
       filled.length === 0
     )
       return toast.error("Select at least one PPE item.");
-    if (["ppe-ledger", "splc"].includes(type) && !filled.some((row) => row.itemId))
+    if (["ppe-ledger", "splc"].includes(type) && !rows.some((row) => selectableUnitIds.has(row.propertyUnitId || "")))
       return toast.error("Select property item for ledger card.");
+    if (["ppe-ledger", "splc"].includes(type) && !rows[0]?.propertyUnitId)
+      return toast.error("Select a specific physical property for its ledger card.");
     if (type === "par" && !fields.accountablePerson?.trim())
       return toast.error("Enter accountable person before issuing PAR.");
     if (type === "ptr" && !fields.toAccountableOfficer?.trim())
@@ -741,6 +785,8 @@ export function PpeDocumentFlow({
       return toast.error(
         "Enter physical count for each PPE item before approval.",
       );
+    if (["rpcppe", "rpcsp"].includes(type) && rows.some((row) => row.itemId && ![0, 1].includes(Number(row.physicalCount))))
+      return toast.error("Each physical property must have a count of 0 or 1.");
     setBusy(true);
     try {
       const formData = {
@@ -750,7 +796,7 @@ export function PpeDocumentFlow({
       };
       const effectiveDocNo =
         ["ppe-ledger", "splc"].includes(type)
-          ? `${type === "splc" ? "SPLC" : "PPELC"}-${tableRows[0]?.itemId || "UNSELECTED"}`
+          ? `${type === "splc" ? "SPLC" : "PPELC"}-${tableRows[0]?.propertyUnitId || "UNSELECTED"}`
           : docNo;
       const saved = await savePpeDocument({
         data: {
@@ -835,27 +881,45 @@ export function PpeDocumentFlow({
   }
 
   const selectableItemIds = new Set(selectableItems.map((item) => item.id));
+  const selectableUnitIds = new Set(ppeUnits.filter((unit) => !unit.fund_cluster ||
+    normalizeFundCluster(unit.fund_cluster) === normalizeFundCluster(fields.fundCluster)).map((unit) => unit.id));
   const tableRows = ["rpcppe", "rpcsp"].includes(type)
-    ? rows.filter((row) => selectableItemIds.has(row.itemId))
+    ? rows.filter((row) => recordId ? selectableItemIds.has(row.itemId) : selectableUnitIds.has(row.propertyUnitId || ""))
+    : ["ppe-ledger", "splc"].includes(type)
+      ? rows.filter((row) => selectableUnitIds.has(row.propertyUnitId || ""))
     : rows.filter((row) => row.itemId && selectableItemIds.has(row.itemId));
-  const ledgerItemId = selectableItemIds.has(rows[0]?.itemId || "") ? rows[0]?.itemId || "" : "";
+  const ledgerUnitId = selectableUnitIds.has(rows[0]?.propertyUnitId || "") ? rows[0]?.propertyUnitId || "" : "";
+  const ledgerUnit = ppeUnits.find((unit) => unit.id === ledgerUnitId);
+  const ledgerItemId = ledgerUnit?.item_id || "";
   const ledgerItem = ppeItems.find((item) => item.id === ledgerItemId);
-  const ledgerMoves = movements
-    .filter((movement) => movement.item_id === ledgerItemId)
-    .sort((a, b) => timestampValue(a.created_at) - timestampValue(b.created_at));
+  const { data: ledgerEvents = [] } = useQuery({
+    queryKey: ["property-unit-events", ledgerUnitId],
+    queryFn: () => listPropertyUnitEvents({ data: { property_unit_id: ledgerUnitId } }) as Promise<PropertyUnitEvent[]>,
+    enabled: Boolean(ledgerUnitId) && ["ppe-ledger", "splc"].includes(type),
+  });
+  const ledgerMoves: PpeMovement[] = ledgerEvents.map((event) => ({
+    id: event.id, item_id: ledgerItemId, type: event.event_type === "received" ? "IN" as const : "OUT" as const,
+    quantity: ["received", "lost", "disposed"].includes(event.event_type) ? 1 : 0,
+    remarks: event.notes || event.event_type, created_at: event.created_at,
+    source_form_type: event.source_form_type, event_type: event.event_type,
+  })).sort((a, b) => timestampValue(a.created_at) - timestampValue(b.created_at));
+  if (ledgerUnit && !ledgerMoves.some((movement) => movement.event_type === "received"))
+    ledgerMoves.unshift({ id: ledgerUnit.id, item_id: ledgerItemId, type: "IN", quantity: 1,
+      remarks: "Legacy acquisition; review property identity", created_at: ledgerUnit.acquired_at, event_type: "received" });
   let ledgerBalance = 0;
   const ledgerRowCount = type === "splc" ? Math.max(ledgerMoves.length, ledgerItemId ? rows.length : 0, 1) : ledgerMoves.length;
   const ledgerPaperRows = Array.from({ length: ledgerRowCount }, (_, index) => {
     const movement = ledgerMoves[index];
     const savedRow = ledgerItemId ? rows[index] : undefined;
-    const unitCost = Number(ledgerItem?.acquisition_cost || 0);
-    const amount = Number(movement?.quantity || 0) * unitCost;
-    if (movement) ledgerBalance += movement.type === "IN" ? amount : -amount;
+    const unitCost = Number(ledgerUnit?.unit_cost || 0);
+    const amount = movement?.event_type === "received" ? unitCost : 0;
+    if (movement?.event_type === "received") ledgerBalance += unitCost;
+    if (["lost", "disposed"].includes(movement?.event_type || "")) ledgerBalance -= unitCost;
     return {
       ...blankRow(ledgerItemId),
       ...savedRow,
       acquiredDate: movement ? dateValue(movement.created_at) : savedRow?.acquiredDate || "",
-      quantity: movement ? (movement.type === "IN" ? String(movement.quantity) : "") : savedRow?.quantity || "",
+      quantity: movement ? (movement.event_type === "received" ? "1" : "") : savedRow?.quantity || "",
       unitCost: String(unitCost),
       remarks: movement?.remarks || savedRow?.remarks || "",
       accumulatedDepreciation:
@@ -864,7 +928,7 @@ export function PpeDocumentFlow({
           : "",
       impairmentLoss:
         savedRow?.impairmentLoss ?? (index === ledgerMoves.length - 1 ? fields.impairmentLoss || "" : ""),
-      disposalTransfer: savedRow?.disposalTransfer ?? (movement?.type === "OUT" ? amount.toFixed(2) : ""),
+      disposalTransfer: savedRow?.disposalTransfer ?? (["lost", "disposed"].includes(movement?.event_type || "") ? unitCost.toFixed(2) : ""),
       ledgerBalance: savedRow?.ledgerBalance ?? (
         ledgerBalance -
         (index === ledgerMoves.length - 1
@@ -876,15 +940,7 @@ export function PpeDocumentFlow({
   const paperRows =
     ["ppe-ledger", "splc"].includes(type)
       ? ledgerPaperRows
-      : ["rpcppe", "rpcsp"].includes(type) && tableRows.length === 0
-        ? selectableItems.map((item) => ({
-            ...blankRow(item.id),
-            quantity: String(item.quantity),
-            propertyNo: item.stock_number || "",
-            unitCost: String(item.acquisition_cost || 0),
-            physicalCount: "",
-          }))
-        : tableRows;
+      : tableRows;
 
   return (
     <div className="ppe-document-flow grid gap-4 xl:grid-cols-[minmax(310px,0.72fr)_minmax(0,1.28fr)]">
@@ -896,9 +952,20 @@ export function PpeDocumentFlow({
               Fields follow {title.appendix} workbook and instruction sheet.
             </p>
           </div>
-          <button className="flow-header-btn" type="button" onClick={startNew}>
-            New form
-          </button>
+          <div className="flex gap-2">
+            {["rpcppe", "rpcsp"].includes(type) && <button className="flow-header-btn" type="button"
+              onClick={() => exportCSV(tableRows.map((row) => {
+                const unit = ppeUnits.find((entry) => entry.id === row.propertyUnitId);
+                const item = ppeItems.find((entry) => entry.id === row.itemId);
+                return { PropertyNumber: row.propertyNo, Article: item?.name || "", Description: item?.description || "",
+                  UnitValue: Number(row.unitCost || 0), Quantity: 1, PhysicalCount: row.physicalCount,
+                  AccountablePerson: unit?.custodian_name || "", Office: unit?.office || "",
+                  Location: unit?.physical_location || "", Remarks: row.remarks };
+              }), `${type}-${date}.csv`)}>
+              <Download className="h-4 w-4" /> Export CSV
+            </button>}
+            <button className="flow-header-btn" type="button" onClick={startNew}>New form</button>
+          </div>
         </div>
         {(matchingDocs.length > 0 ||
           (type === "par" && parForms.length > 0)) && (
@@ -949,12 +1016,13 @@ export function PpeDocumentFlow({
               className="ppe-field"
               type="date"
               value={date}
-              disabled={isReadOnly}
+              disabled={isReadOnly || ["rpcppe", "rpcsp"].includes(type)}
               onChange={(event) => {
                 setDate(event.target.value);
                 updateField("date", event.target.value);
               }}
             />
+            {["rpcppe", "rpcsp"].includes(type) && !recordId && <span className="text-xs text-muted-foreground">Current register snapshot</span>}
           </label>
           {FIELD_SETS[type].map((field) => (
             <label className="ppe-label" key={field.key}>
@@ -1014,7 +1082,9 @@ export function PpeDocumentFlow({
             <div className="space-y-3">
               {rows
                 .map((row, index) => ({ row, index }))
-                .filter(({ row }) => selectableItemIds.has(row.itemId))
+                .filter(({ row }) => ["rpcppe", "rpcsp"].includes(type)
+                  ? (recordId ? selectableItemIds.has(row.itemId) : selectableUnitIds.has(row.propertyUnitId || ""))
+                  : selectableItemIds.has(row.itemId))
                 .map(({ row, index }) => (
                 <div
                   className="grid gap-2 rounded-md border border-border p-3 sm:grid-cols-2"
@@ -1033,7 +1103,8 @@ export function PpeDocumentFlow({
                           );
                           updateRow(index, {
                             itemId: event.target.value,
-                            propertyNo: item?.stock_number || "",
+                            propertyUnitId: "",
+                            propertyNo: "",
                             unitCost: String(item?.acquisition_cost || 0),
                             quantity: "1",
                           });
@@ -1046,6 +1117,27 @@ export function PpeDocumentFlow({
                             {displayItemName(item.name)}
                           </option>
                         ))}
+                      </select>
+                    </label>
+                  )}
+                  {!["rpcppe", "rpcsp"].includes(type) && (
+                    <label className="ppe-label sm:col-span-2">
+                      Physical property
+                      <select className="ppe-field" value={row.propertyUnitId || ""} disabled={isReadOnly}
+                        onChange={(event) => {
+                          const unit = ppeUnits.find((candidate) => candidate.id === event.target.value);
+                          updateRow(index, unit ? { propertyUnitId: unit.id, itemId: unit.item_id,
+                            propertyNo: unit.property_number, unitCost: String(unit.unit_cost),
+                            acquiredDate: unit.acquired_at.slice(0, 10), quantity: "1",
+                            endUser: unit.custodian_name || "" } : { propertyUnitId: "", propertyNo: "" });
+                        }}>
+                        <option value="">Select a property number</option>
+                        {ppeUnits.filter((unit) => unit.item_id === row.itemId && !unit.needs_review
+                          && unit.status === "issued"
+                          && !rows.some((other, otherIndex) => otherIndex !== index && other.propertyUnitId === unit.id))
+                          .map((unit) => <option key={unit.id} value={unit.id}>
+                            {unit.property_number} · {unit.custodian_name || "Unassigned"} · {unit.physical_location || unit.office || "Location unknown"}
+                          </option>)}
                       </select>
                     </label>
                   )}
@@ -1148,21 +1240,22 @@ export function PpeDocumentFlow({
               {type === "splc" ? "Semi-expendable property" : "PPE item"}
             <select
               className="ppe-field"
-              value={ledgerItemId}
-              onChange={(event) =>
-                setRows([{ ...blankRow(event.target.value) }])
-              }
+              value={ledgerUnitId}
+              onChange={(event) => {
+                const unit = ppeUnits.find((candidate) => candidate.id === event.target.value);
+                setRows(unit ? [{ ...blankRow(unit.item_id), propertyUnitId: unit.id,
+                  propertyNo: unit.property_number, unitCost: String(unit.unit_cost) }] : [blankRow()]);
+              }}
             >
-              <option value="">Select PPE…</option>
-              {ppeItems.map((item) => (
-                <option key={item.id} value={item.id}>
-                  {item.stock_number ? `${item.stock_number} — ` : ""}
-                  {displayItemName(item.name)}
+              <option value="">Select physical property</option>
+              {ppeUnits.filter((unit) => selectableUnitIds.has(unit.id)).map((unit) => (
+                <option key={unit.id} value={unit.id}>
+                  {unit.property_number} — {displayItemName(ppeItems.find((item) => item.id === unit.item_id)?.name || "Property")}
                 </option>
               ))}
             </select>
             <span className="text-xs font-normal text-muted-foreground">
-              Movement rows come from IAR receipts and RIS issues.
+              Movement rows come from this physical property's receipt and accountability history.
             </span>
           </label>
         )}
@@ -1194,6 +1287,45 @@ export function PpeDocumentFlow({
           <p className="mt-3 text-xs text-amber-700">
             Read-only: your role cannot edit forms.
           </p>
+        )}
+        {["rpcppe", "rpcsp"].includes(type) && (
+          <details className="mt-4 border-t border-border pt-3">
+            <summary className="cursor-pointer text-sm font-semibold">Physical property register ({ppeUnits.length})</summary>
+            <p className="mt-1 text-xs text-muted-foreground">Review historical units and record each property number, accountable person, office, and room/site.</p>
+            <input className="ppe-field mt-2" value={unitQuery} onChange={(event) => setUnitQuery(event.target.value)}
+              placeholder="Search property number, item, person, or location" />
+            <div className="mt-2 max-h-72 space-y-2 overflow-y-auto">
+              {ppeUnits.filter((unit) => [unit.property_number, unit.custodian_name, unit.office,
+                unit.physical_location, itemNameById.get(unit.item_id)]
+                .some((value) => String(value || "").toLowerCase().includes(unitQuery.toLowerCase()))).slice(0, 200).map((unit) => (
+                <div key={unit.id} className="rounded border border-border p-2 text-xs">
+                  <div className="flex items-start justify-between gap-2">
+                    <div><strong>{unit.property_number}</strong> · {itemNameById.get(unit.item_id) || "Property"}
+                      {unit.needs_review && <span className="ml-2 font-semibold text-amber-700">Needs review</span>}
+                      <div className="mt-1 text-muted-foreground">{propertyRemarks(unit)}</div>
+                    </div>
+                    {canWrite && <button type="button" className="flow-header-btn" onClick={() => editUnit(unit)}>Edit</button>}
+                  </div>
+                  {editingUnitId === unit.id && canWrite && (
+                    <div className="mt-2 grid gap-2 sm:grid-cols-2">
+                      <label>Property number<input className="ppe-field" value={unitDraft.property_number} onChange={(event) => setUnitDraft({ ...unitDraft, property_number: event.target.value })} /></label>
+                      <label>Status<select className="ppe-field" disabled={!unit.needs_review} value={unitDraft.status} onChange={(event) => setUnitDraft({ ...unitDraft, status: event.target.value })}>
+                        {["available", "issued", "returned", "lost", "damaged", "disposed"].map((status) => <option key={status} value={status}>{status}</option>)}
+                      </select></label>
+                      <label>Accountable person<input className="ppe-field" disabled={!unit.needs_review} value={unitDraft.custodian_name} onChange={(event) => setUnitDraft({ ...unitDraft, custodian_name: event.target.value })} /></label>
+                      <label>Office<input className="ppe-field" disabled={!unit.needs_review} value={unitDraft.office} onChange={(event) => setUnitDraft({ ...unitDraft, office: event.target.value })} /></label>
+                      <label className="sm:col-span-2">Room / site<input className="ppe-field" value={unitDraft.physical_location} onChange={(event) => setUnitDraft({ ...unitDraft, physical_location: event.target.value })} /></label>
+                      <div className="flex gap-2 sm:col-span-2">
+                        <button type="button" className="flow-primary" disabled={busy} onClick={() => void saveUnit()}>Save property</button>
+                        <button type="button" className="flow-header-btn" onClick={() => setEditingUnitId("")}>Cancel</button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              ))}
+              {ppeUnits.length > 200 && <p className="text-xs text-muted-foreground">Showing up to 200 matching properties. Refine the search to find another unit.</p>}
+            </div>
+          </details>
         )}
       </section>
 
@@ -1235,7 +1367,7 @@ export function PpeDocumentFlow({
               <>
                 <div><b>{type === "splc" ? "Semi-Expendable Property:" : "Property, Plant and Equipment:"}</b> {ledgerItem?.name || ""}</div>
                 <div>
-                  <b>Property Number:</b> {ledgerItem?.stock_number || ""}
+                  <b>Property Number:</b> {ledgerUnit?.property_number || ""}
                 </div>
                 <div>
                   <b>Object Account Code:</b> {fields.objectAccountCode}
@@ -1261,7 +1393,7 @@ export function PpeDocumentFlow({
             )}
             {type === "splc" && (
               <div className="ppe-paper-wide">
-                <b>Semi-Expendable Property Number:</b> {ledgerItem?.stock_number || "________________________"} &nbsp;
+                <b>Semi-Expendable Property Number:</b> {ledgerUnit?.property_number || "________________________"} &nbsp;
                 <b>Description:</b> {ledgerItem?.description || ledgerItem?.name || ""} &nbsp;
                 <b>UACS Object Code:</b> {fields.objectAccountCode || ""}
               </div>

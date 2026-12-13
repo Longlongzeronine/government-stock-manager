@@ -390,6 +390,75 @@ export const listItems = createServerFn({ method: "GET" }).handler(async () => {
   });
 });
 
+export const listPropertyUnits = createServerFn({ method: "GET" }).handler(async () => {
+  await assertAuthenticatedFromRequest();
+  return withDbFallback(
+    async (sql) => await sql`SELECT p.*, f.iar_no FROM property_units p
+      LEFT JOIN iar_items ii ON ii.id=p.iar_item_id
+      LEFT JOIN iar_forms f ON f.id=ii.iar_id
+      ORDER BY p.item_id, p.sequence_no`,
+    async () => {
+      const rows: any[] = [];
+      for (let offset = 0;; offset += 1000) {
+        const page = await sbSelect<any>("property_units", `select=*,iar:iar_items(iar:iar_forms(iar_no))&order=property_number.asc&limit=1000&offset=${offset}`);
+        rows.push(...page.map((row: any) => ({ ...row, iar_no: row.iar?.iar?.iar_no || null, iar: undefined })));
+        if (page.length < 1000) return rows;
+      }
+    },
+  );
+});
+
+export const listPropertyUnitEvents = createServerFn({ method: "GET" })
+  .inputValidator((d: { property_unit_id: string }) => d)
+  .handler(async ({ data }) => {
+    await assertAuthenticatedFromRequest();
+    return withDbFallback(
+      async (sql) => await sql`SELECT * FROM property_unit_events WHERE property_unit_id=${data.property_unit_id} ORDER BY created_at DESC`,
+      async () => await sbSelect("property_unit_events", `select=*&property_unit_id=eq.${encodeURIComponent(data.property_unit_id)}&order=created_at.desc&limit=1000`),
+    );
+  });
+
+export const updatePropertyUnit = createServerFn({ method: "POST" })
+  .inputValidator((d: { id: string; property_number: string; status: string; custodian_name?: string | null; office?: string | null; physical_location?: string | null }) => d)
+  .handler(async ({ data }) => {
+    await assertInventoryWriteFromRequest();
+    const propertyNumber = String(data.property_number || "").trim();
+    if (!propertyNumber) throw new Error("Property number is required.");
+    if (!["available", "issued", "returned", "lost", "damaged", "disposed"].includes(data.status))
+      throw new Error("Choose a resolved property status.");
+    if (data.status === "issued" && (!String(data.custodian_name || "").trim() || !String(data.office || "").trim()))
+      throw new Error("Issued property requires an accountable person and office.");
+    return withDbFallback(
+      async (sql) => sql.begin(async (tx: any) => {
+        const [before] = await tx`SELECT * FROM property_units WHERE id=${data.id} FOR UPDATE`;
+        if (!before) throw new Error("Property record was not found.");
+        if (!before.needs_review && (data.status !== before.status ||
+          String(data.custodian_name || "").trim() !== String(before.custodian_name || "").trim() ||
+          String(data.office || "").trim() !== String(before.office || "").trim()))
+          throw new Error("Use a property issuance or transfer form to change accountability.");
+        const [row] = await tx`UPDATE property_units SET property_number=${propertyNumber}, status=${data.status},
+          custodian_name=${String(data.custodian_name || "").trim() || null}, office=${String(data.office || "").trim() || null},
+          physical_location=${String(data.physical_location || "").trim() || null}, needs_review=false, updated_at=now()
+          WHERE id=${data.id} RETURNING *`;
+        await tx`UPDATE items SET quantity=greatest(coalesce(quantity,0)
+            + ${["available", "returned"].includes(row.status) ? 1 : 0}
+            - ${["available", "returned"].includes(before.status) ? 1 : 0},0),
+          issued_quantity=(SELECT count(*) FROM property_units
+            WHERE item_id=${before.item_id} AND status IN ('issued','unreconciled'))
+          WHERE id=${before.item_id}`;
+        await tx`INSERT INTO property_unit_events ${tx({ property_unit_id: data.id, event_type: "reconciled",
+          from_custodian: before.custodian_name, to_custodian: row.custodian_name,
+          from_office: before.office, to_office: row.office,
+          from_location: before.physical_location, to_location: row.physical_location,
+          notes: before.needs_review ? "Historical property reconciled" : "Property details updated" })}`;
+        return row;
+      }),
+      async () => sbRpc("update_property_unit", { p_id: data.id, p_property_number: propertyNumber,
+        p_status: data.status, p_custodian: data.custodian_name || null, p_office: data.office || null,
+        p_location: data.physical_location || null }, getRestWriteConfig()),
+    );
+  });
+
 export const getItem = createServerFn({ method: "GET" })
   .inputValidator((d: { id: string }) => d)
   .handler(async ({ data }) => {
@@ -536,6 +605,7 @@ export const createItem = createServerFn({ method: "POST" })
       name,
       description: String(data.description || "").trim() || null,
     };
+    const targetClass = classifyInventoryItem(itemData.item_type, itemData.acquisition_cost).inventory_classification;
     const created = await withDbFallback(
       async (sql) => {
         return sql.begin(async (tx: any) => {
@@ -546,6 +616,7 @@ export const createItem = createServerFn({ method: "POST" })
             SELECT id FROM items
             WHERE lower(btrim(name)) = lower(btrim(${itemData.name}))
               AND lower(btrim(coalesce(description, ''))) = lower(btrim(coalesce(${itemData.description}, '')))
+              AND inventory_classification = ${targetClass}
             LIMIT 1
           `;
           if (duplicate) throw new Error("Matching inventory item already exists. Select or edit the existing item to avoid a duplicate master record.");
@@ -567,8 +638,8 @@ export const createItem = createServerFn({ method: "POST" })
       },
       async () => {
         const writeCfg = getRestWriteConfig();
-        const matches = await sbSelect("items", `select=id,name,description&name=ilike.${encodeURIComponent(itemData.name)}&limit=2000`);
-        if (matches.some((item: any) => String(item.name || "").trim().toLocaleLowerCase() === itemData.name.toLocaleLowerCase() && String(item.description || "").trim().toLocaleLowerCase() === String(itemData.description || "").trim().toLocaleLowerCase())) {
+        const matches = await sbSelect("items", `select=id,name,description,inventory_classification&name=ilike.${encodeURIComponent(itemData.name)}&limit=2000`);
+        if (matches.some((item: any) => item.inventory_classification === targetClass && String(item.name || "").trim().toLocaleLowerCase() === itemData.name.toLocaleLowerCase() && String(item.description || "").trim().toLocaleLowerCase() === String(itemData.description || "").trim().toLocaleLowerCase())) {
           throw new Error("Matching inventory item already exists. Select or edit the existing item to avoid a duplicate master record.");
         }
         const hostedCategoryId = await resolveHostedCategoryId(itemData.category_id, itemData.category_name);
@@ -623,12 +694,12 @@ async function importItemsHosted(items: any[]) {
   }
   const existing = await sbSelect<any>(
     "items",
-    "select=id,name,description,barcode_value,stock_number,sort_order&order=name.asc&limit=10000",
+    "select=id,name,description,item_type,acquisition_cost,inventory_classification,barcode_value,stock_number,sort_order&order=name.asc&limit=10000",
   );
   const names = new Map<string, { id: string | null; barcode: string | null; description: string | null }>();
   const codes = new Map<string, { id: string | null; name: string; description: string | null }>();
   for (const item of existing) {
-    const nameKey = String(item.name || "").trim().toLowerCase();
+    const nameKey = `${item.inventory_classification || classifyInventoryItem(item.item_type, item.acquisition_cost).inventory_classification}|${String(item.name || "").trim().toLowerCase()}`;
     const barcode = String(item.barcode_value || "").trim();
     if (!names.has(nameKey)) names.set(nameKey, { id: item.id, barcode: barcode || null, description: item.description || null });
     if (barcode && !codes.has(barcode.toLowerCase())) codes.set(barcode.toLowerCase(), { id: item.id, name: String(item.name).trim(), description: item.description || null });
@@ -689,7 +760,7 @@ async function importItemsHosted(items: any[]) {
   for (const item of items) {
     const name = String(item?.name || "").trim();
     const barcode = String(item?.barcode_value || "").trim();
-    const nameKey = name.toLowerCase();
+    const nameKey = `${classifyInventoryItem(item.item_type, item.acquisition_cost).inventory_classification}|${name.toLowerCase()}`;
     const codeKey = barcode.toLowerCase();
     if (!name) {
       skipped += 1;
@@ -746,11 +817,11 @@ export const importItems = createServerFn({ method: "POST" })
   .inputValidator((d: { items: any[] }) => d)
   .handler(async ({ data }) => {
     return withDbFallback(async (sql) => {
-    const existing = await sql`SELECT id, name, barcode_value FROM items ORDER BY (barcode_value IS NOT NULL) DESC, name ASC`;
+    const existing = await sql`SELECT id, name, description, item_type, acquisition_cost, inventory_classification, barcode_value FROM items ORDER BY (barcode_value IS NOT NULL) DESC, name ASC`;
     const names = new Map<string, { id: string | null; barcode: string | null; description: string | null }>();
     const codes = new Map<string, { id: string | null; name: string; description: string | null }>();
     for (const item of existing as any[]) {
-      const nameKey = String(item.name).trim().toLowerCase();
+      const nameKey = `${item.inventory_classification || classifyInventoryItem(item.item_type, item.acquisition_cost).inventory_classification}|${String(item.name).trim().toLowerCase()}`;
       const barcode = String(item.barcode_value || "").trim();
       if (!names.has(nameKey)) names.set(nameKey, { id: item.id, barcode: barcode || null, description: item.description || null });
       if (barcode && !codes.has(barcode.toLowerCase())) codes.set(barcode.toLowerCase(), { id: item.id, name: String(item.name).trim(), description: item.description || null });
@@ -788,7 +859,7 @@ export const importItems = createServerFn({ method: "POST" })
     for (const item of data.items || []) {
       const name = String(item.name || "").trim();
       const barcode = String(item.barcode_value || "").trim();
-      const nameKey = name.toLowerCase();
+      const nameKey = `${classifyInventoryItem(item.item_type, item.acquisition_cost).inventory_classification}|${name.toLowerCase()}`;
       const codeKey = barcode.toLowerCase();
       if (!name) {
         skipped += 1;
@@ -1385,6 +1456,7 @@ export const createTransaction = createServerFn({ method: "POST" })
             source_form_type: data.source_form_type || null,
             source_form_id: data.source_form_id || null,
             source_line_id: data.source_line_id || null,
+            property_unit_ids: Array.isArray(data.property_unit_ids) ? data.property_unit_ids : null,
           })}
           RETURNING *
         `;
@@ -1429,6 +1501,7 @@ export const createTransaction = createServerFn({ method: "POST" })
           source_form_type: data.source_form_type || null,
           source_form_id: data.source_form_id || null,
           source_line_id: data.source_line_id || null,
+          property_unit_ids: Array.isArray(data.property_unit_ids) ? data.property_unit_ids : null,
         }, getRestWriteConfig());
         return { ...row, stock_number: item.stock_number };
       },
@@ -1594,13 +1667,13 @@ export const listIarForms = createServerFn({ method: "GET" }).handler(
     await getPermittedFormKeysFromRequest(["supplies_iar", "semi_iar", "ppe_iar"], "list");
     return withDbFallback(
       async (sql) => await sql`
-        SELECT id, iar_no, form_data FROM iar_forms ORDER BY created_at DESC
+        SELECT id, iar_no, fund_cluster, form_data FROM iar_forms ORDER BY created_at DESC
       `,
       // Hosted IAR forms have authenticated-only RLS. Forms Flow needs their
       // fund-cluster metadata to match accepted IAR stock to the active cluster.
       async () => await sbSelectService(
         "iar_forms",
-        "select=id,iar_no,form_data&order=created_at.desc&limit=5000",
+        "select=id,iar_no,fund_cluster,form_data&order=created_at.desc&limit=5000",
       ),
     ).catch(() => []);
   },
@@ -1716,7 +1789,7 @@ export const getRisFormDetails = createServerFn({ method: "GET" })
         const [form] = data.id
           ? await sql`
               SELECT
-                r.id, r.ris_no, r.office, r.purpose,
+                r.id, r.ris_no, r.office, r.physical_location, r.fund_cluster, r.purpose,
                 r.requested_by, r.approved_by, r.issued_by, r.received_by,
                 to_char(r.approved_date, 'YYYY-MM-DD') AS approved_date,
                 to_char(r.issued_date, 'YYYY-MM-DD') AS issued_date,
@@ -1728,6 +1801,8 @@ export const getRisFormDetails = createServerFn({ method: "GET" })
                     'id', ri.id,
                     'item_id', ri.item_id,
                     'quantity', ri.quantity,
+                    'unit_cost', ri.unit_cost,
+                    'property_unit_ids', ri.property_unit_ids,
                     'remarks', ri.remarks,
                     'item', json_build_object(
                       'id', i.id,
@@ -1748,7 +1823,7 @@ export const getRisFormDetails = createServerFn({ method: "GET" })
             `
           : await sql`
               SELECT
-                r.id, r.ris_no, r.office, r.purpose,
+                r.id, r.ris_no, r.office, r.physical_location, r.fund_cluster, r.purpose,
                 r.requested_by, r.approved_by, r.issued_by, r.received_by,
                 to_char(r.approved_date, 'YYYY-MM-DD') AS approved_date,
                 to_char(r.issued_date, 'YYYY-MM-DD') AS issued_date,
@@ -1760,6 +1835,8 @@ export const getRisFormDetails = createServerFn({ method: "GET" })
                     'id', ri.id,
                     'item_id', ri.item_id,
                     'quantity', ri.quantity,
+                    'unit_cost', ri.unit_cost,
+                    'property_unit_ids', ri.property_unit_ids,
                     'remarks', ri.remarks,
                     'item', json_build_object(
                       'id', i.id,
@@ -1796,12 +1873,13 @@ export const getRisFormDetails = createServerFn({ method: "GET" })
         await assertFormAccessFromRequest(`${prefix}_ris`, "read");
         const lines = await sbSelect<any>(
           "ris_items",
-          `select=id,item_id,quantity,remarks,item:items(id,name,description,unit,acquisition_cost)&ris_id=eq.${encodeURIComponent(form.id)}&order=created_at.asc&limit=1000`,
+          `select=id,item_id,quantity,unit_cost,remarks,property_unit_ids,item:items(id,name,description,unit,acquisition_cost)&ris_id=eq.${encodeURIComponent(form.id)}&order=created_at.asc&limit=1000`,
         );
         return {
           id: form.id,
           ris_no: form.ris_no,
           office: form.office,
+          physical_location: form.physical_location ?? null,
           purpose: form.purpose,
           requested_by: form.requested_by,
           approved_by: form.approved_by,
@@ -1938,7 +2016,9 @@ export const createRisForm = createServerFn({ method: "POST" })
     await assertFormAccessFromRequest(`${data.property_flow === "semi-expendable" ? "semi" : data.property_flow === "ppe" ? "ppe" : "supplies"}_ris`, "create");
     const payload = {
         ris_no: data.ris_no,
+        fund_cluster: data.fund_cluster || null,
         office: data.office || null,
+        physical_location: data.physical_location || null,
         purpose: data.purpose || null,
         requested_by: data.requested_by || null,
         approved_by: data.approved_by || null,
@@ -2315,6 +2395,7 @@ export const createRisItem = createServerFn({ method: "POST" })
         unit_cost: Number(data.unit_cost || 0),
         remarks: data.remarks || null,
         transaction_id: data.transaction_id || null,
+        property_unit_ids: Array.isArray(data.property_unit_ids) ? data.property_unit_ids : null,
     };
     return withDbFallback(
       async (sql) => {
@@ -2322,6 +2403,65 @@ export const createRisItem = createServerFn({ method: "POST" })
         return row;
       },
       async () => sbInsert("ris_items", payload, getRestWriteConfig()),
+    );
+  });
+
+export const postPropertyRis = createServerFn({ method: "POST" })
+  .inputValidator((d: any) => d)
+  .handler(async ({ data }) => {
+    const flow = data.property_flow;
+    if (flow !== "semi-expendable" && flow !== "ppe") throw new Error("Property flow is required.");
+    await assertFormAccessFromRequest(`${flow === "ppe" ? "ppe" : "semi"}_ris`, "issue");
+    if (!Array.isArray(data.segments) || !data.segments.length) throw new Error("Add physical properties to the RIS.");
+    const form = data.form || {};
+    const formPayload = {
+      ris_no: String(form.ris_no || ""), fund_cluster: form.fund_cluster || null,
+      office: form.office || null, physical_location: form.physical_location || null,
+      purpose: form.purpose || null, requested_by: form.requested_by || null,
+      approved_by: form.approved_by || null, issued_by: form.issued_by || null,
+      received_by: form.received_by || null, approved_date: form.approved_date || null,
+      issued_date: form.issued_date || null, verification_token: form.verification_token || null,
+      verification_code: form.verification_code || null, document_version: Number(form.document_version || 1),
+      verification_status: "issued", verification_published_at: form.verification_published_at || new Date().toISOString(),
+      created_by: form.created_by || null, created_by_name: form.created_by_name || null,
+      status: "pending", priority: form.priority || "normal", property_flow: flow,
+    };
+    if (!formPayload.ris_no || !formPayload.office || !formPayload.received_by) throw new Error("RIS number, office, and receiver are required.");
+    return withDbFallback(
+      async (sql) => sql.begin(async (tx: any) => {
+        const [ris] = await tx`INSERT INTO ris_forms ${tx(formPayload)} RETURNING *`;
+        const custodian = formPayload.received_by || formPayload.requested_by;
+        const [accountability] = flow === "ppe"
+          ? await tx`INSERT INTO par_forms ${tx({ par_no: `PAR-${ris.ris_no}`, ris_id: ris.id,
+              accountable_person: custodian, office: ris.office,
+              created_by: formPayload.created_by, created_by_name: formPayload.created_by_name })} RETURNING id`
+          : await tx`INSERT INTO ics_forms ${tx({ ics_no: `ICS-${ris.ris_no}`, ris_id: ris.id,
+              custodian_name: custodian, office: ris.office,
+              created_by: formPayload.created_by, created_by_name: formPayload.created_by_name })} RETURNING id`;
+        for (const line of data.segments) {
+          const ids = Array.isArray(line.property_unit_ids) ? line.property_unit_ids : [];
+          const qty = Number(line.quantity);
+          if (!line.item_id || !Number.isInteger(qty) || qty <= 0 || ids.length !== qty)
+            throw new Error("Each RIS property segment must identify every physical unit.");
+          const remarks = [`RIS ${ris.ris_no}`, `Fund Cluster: ${ris.fund_cluster || ""}`,
+            `Office: ${ris.office}`, ris.physical_location ? `Location: ${ris.physical_location}` : "",
+            formPayload.purpose ? `Purpose: ${formPayload.purpose}` : "", line.remarks].filter(Boolean).join(" | ");
+          const [movement] = await tx`INSERT INTO transactions ${tx({ item_id: line.item_id, type: "OUT", quantity: qty,
+            staff_id: formPayload.created_by, staff_name: formPayload.created_by_name,
+            source_form_type: "RIS", source_form_id: ris.id, source_line_id: line.source_line_id || null,
+            property_unit_ids: ids, remarks })} RETURNING id`;
+          await tx`INSERT INTO ris_items ${tx({ ris_id: ris.id, item_id: line.item_id, quantity: qty,
+            unit_cost: Number(line.unit_cost), remarks: line.remarks || null,
+            transaction_id: movement.id, property_unit_ids: ids })}`;
+          const payload = { item_id: line.item_id, quantity: qty, unit_cost: Number(line.unit_cost),
+            remarks: line.remarks || null, property_unit_ids: ids };
+          if (flow === "ppe") await tx`INSERT INTO par_items ${tx({ ...payload, par_id: accountability.id })}`;
+          else await tx`INSERT INTO ics_items ${tx({ ...payload, ics_id: accountability.id })}`;
+        }
+        return ris;
+      }),
+      async () => sbRpc("post_property_ris", { p_payload: { property_flow: flow, form: formPayload,
+        segments: data.segments } }, getRestWriteConfig()),
     );
   });
 
@@ -2616,6 +2756,7 @@ export const listIcsForms = createServerFn({ method: "GET" }).handler(async () =
         COALESCE(
           json_agg(json_build_object(
             'item_id', ii.item_id,
+            'property_unit_ids', ii.property_unit_ids,
             'quantity', ii.quantity,
             'unit_cost', ii.unit_cost,
             'remarks', ii.remarks
@@ -2636,7 +2777,7 @@ export const listIcsForms = createServerFn({ method: "GET" }).handler(async () =
       const ids = forms.map((form) => String(form.id));
       const items = await sbSelect<any>(
         "ics_items",
-        `select=ics_id,item_id,quantity,unit_cost,remarks&ics_id=in.(${ids.map(encodeURIComponent).join(",")})&limit=10000`,
+        `select=ics_id,item_id,quantity,unit_cost,remarks,property_unit_ids&ics_id=in.(${ids.map(encodeURIComponent).join(",")})&limit=10000`,
       );
       const linesByIcs = new Map<string, any[]>();
       for (const line of items) {
@@ -2663,7 +2804,7 @@ export const listAccountabilityEvents = createServerFn({ method: "GET" }).handle
         rf.id AS ris_form_id,
         i.name AS item_name,
         i.description AS item_description,
-        i.stock_number,
+        coalesce(pu.property_number, i.stock_number) AS stock_number,
         i.unit,
         i.acquisition_cost,
         i.inventory_classification
@@ -2672,12 +2813,13 @@ export const listAccountabilityEvents = createServerFn({ method: "GET" }).handle
         ON rf.ris_no = regexp_replace(coalesce(e.reference_no, ''), '^RIS\\s*', '', 'i')
       LEFT JOIN ris_items ri ON ri.ris_id = rf.id AND ri.item_id = e.item_id
       LEFT JOIN items i ON i.id = e.item_id
+      LEFT JOIN property_units pu ON pu.id = e.property_unit_id
       ORDER BY e.created_at ASC
     `,
     async () => {
       const events = await sbSelect<any>(
         "accountability_events",
-        "select=id,item_id,quantity,event_type,reference_no,reported_by,from_custodian,to_custodian,notes,created_at&order=created_at.asc&limit=10000",
+        "select=id,item_id,property_unit_id,quantity,event_type,reference_no,reported_by,from_custodian,to_custodian,notes,created_at&order=created_at.asc&limit=10000",
       );
       if (!events.length) return [];
       const itemIds = [...new Set(events.map((event) => String(event.item_id)))];
@@ -2696,6 +2838,9 @@ export const listAccountabilityEvents = createServerFn({ method: "GET" }).handle
       const formsByNo = new Map(forms.map((form) => [String(form.ris_no), String(form.id)]));
       const quantityByFormItem = new Map(lines.map((line) => [`${line.ris_id}:${line.item_id}`, line.quantity]));
       const itemsById = new Map(items.map((item) => [String(item.id), item]));
+      const propertyIds = [...new Set(events.map((event) => String(event.property_unit_id || "")).filter(Boolean))];
+      const units = propertyIds.length ? await sbSelect<any>("property_units", `select=id,property_number&id=in.(${propertyIds.map(encodeURIComponent).join(",")})&limit=10000`) : [];
+      const unitsById = new Map(units.map((unit) => [String(unit.id), unit]));
       return events.map((event) => {
         const risNo = String(event.reference_no || "").replace(/^RIS\s*/i, "");
         const risId = formsByNo.get(risNo);
@@ -2706,7 +2851,7 @@ export const listAccountabilityEvents = createServerFn({ method: "GET" }).handle
           ris_form_id: risId || null,
           item_name: item?.name || "",
           item_description: item?.description || "",
-          stock_number: item?.stock_number || "",
+          stock_number: unitsById.get(String(event.property_unit_id))?.property_number || item?.stock_number || "",
           unit: item?.unit || "",
           acquisition_cost: item?.acquisition_cost || 0,
           inventory_classification: item?.inventory_classification || null,
@@ -2746,6 +2891,7 @@ export const createIcsItem = createServerFn({ method: "POST" })
         quantity: Number(data.quantity),
         unit_cost: Number(data.unit_cost || 0),
         remarks: data.remarks || null,
+        property_unit_ids: Array.isArray(data.property_unit_ids) ? data.property_unit_ids : null,
     };
     return withDbFallback(
       async (sql) => {
@@ -2786,6 +2932,7 @@ export const createParItem = createServerFn({ method: "POST" })
         quantity: Number(data.quantity),
         unit_cost: Number(data.unit_cost || 0),
         remarks: data.remarks || null,
+        property_unit_ids: Array.isArray(data.property_unit_ids) ? data.property_unit_ids : null,
     };
     return withDbFallback(
       async (sql) => {
@@ -2809,6 +2956,7 @@ export const listParForms = createServerFn({ method: "GET" }).handler(async () =
       SELECT p.id, p.par_no, p.accountable_person, p.office, p.status, p.created_at,
         coalesce(json_agg(json_build_object(
           'item_id', pi.item_id, 'quantity', pi.quantity, 'unit_cost', pi.unit_cost,
+          'property_unit_ids', pi.property_unit_ids,
           'remarks', pi.remarks, 'item', json_build_object('id', i.id, 'name', i.name,
           'description', i.description, 'stock_number', i.stock_number, 'unit', i.unit,
           'acquisition_cost', i.acquisition_cost)
@@ -2821,7 +2969,7 @@ export const listParForms = createServerFn({ method: "GET" }).handler(async () =
       const forms = await sbSelect<any>("par_forms", "select=id,par_no,accountable_person,office,status,created_at&order=created_at.desc&limit=5000");
       if (!forms.length) return [];
       const formIds = forms.map((form) => String(form.id));
-      const lines = await sbSelect<any>("par_items", `select=par_id,item_id,quantity,unit_cost,remarks&par_id=in.(${formIds.map(encodeURIComponent).join(",")})&limit=10000`);
+      const lines = await sbSelect<any>("par_items", `select=par_id,item_id,quantity,unit_cost,remarks,property_unit_ids&par_id=in.(${formIds.map(encodeURIComponent).join(",")})&limit=10000`);
       const itemIds = [...new Set(lines.map((line) => String(line.item_id)))];
       const items = itemIds.length ? await sbSelect<any>("items", `select=id,name,description,stock_number,unit,acquisition_cost&id=in.(${itemIds.map(encodeURIComponent).join(",")})&limit=10000`) : [];
       const itemsById = new Map(items.map((item) => [String(item.id), item]));
@@ -2838,6 +2986,7 @@ export const savePpeDocument = createServerFn({ method: "POST" })
     const type = String(data.document_type || "");
     const formKey = type === "splc" ? "semi_splc" : type === "ppe-ledger" ? "ppe_ppelc" : type === "rspi" ? "semi_rspi" : null;
     if (formKey) await assertFormAccessFromRequest(formKey, "save");
+    else await assertInventoryWriteFromRequest();
     if (!["ppe-ledger", "par", "ptr", "rpcppe", "iirup", "rlsddp", "rrpe", "splc", "itr", "rpcsp"].includes(type))
       throw new Error("Unsupported property form type.");
     const number = String(data.document_no || "").trim();
@@ -2894,6 +3043,9 @@ export const approvePpeDocument = createServerFn({ method: "POST" })
         if (doc.status === "approved") return doc;
         const form = doc.form_data || {};
         const rows = Array.isArray(form.items) ? form.items.filter((line: any) => line.itemId) : [];
+        if (["par", "ptr", "itr", "iirup", "rlsddp", "rrpe"].includes(doc.document_type) &&
+          rows.some((line: any) => !line.propertyUnitId || Number(line.quantity || 1) !== 1))
+          throw new Error("Each property form row must select one physical property.");
         const actorId = data.created_by || doc.created_by || null;
         const actorName = data.created_by_name || doc.created_by_name || "";
         if (doc.document_type === "par") {
@@ -2904,40 +3056,39 @@ export const approvePpeDocument = createServerFn({ method: "POST" })
             RETURNING id
           `;
           for (const line of rows) {
-            const [existing] = await tx`SELECT id FROM par_items WHERE par_id = ${par.id} AND item_id = ${line.itemId} LIMIT 1`;
+            const [existing] = await tx`SELECT id FROM par_items WHERE par_id = ${par.id} AND property_unit_ids @> ARRAY[${line.propertyUnitId}::uuid] LIMIT 1`;
             if (!existing) {
               const quantity = Math.max(Number(line.quantity || 1), 0);
-              await tx`INSERT INTO par_items (par_id,item_id,quantity,unit_cost,remarks) VALUES (${par.id}, ${line.itemId}::uuid, ${quantity}, ${Number(line.unitCost || 0)}, ${line.remarks || null})`;
-              await tx`UPDATE items SET accountability_status = 'issued', issued_quantity = coalesce(issued_quantity,0) + ${quantity} WHERE id = ${line.itemId}::uuid`;
+              await tx`INSERT INTO par_items (par_id,item_id,quantity,unit_cost,remarks,property_unit_ids) VALUES (${par.id}, ${line.itemId}::uuid, ${quantity}, ${Number(line.unitCost || 0)}, ${line.remarks || null}, ARRAY[${line.propertyUnitId}::uuid])`;
             }
           }
         }
-        for (const line of ["ptr", "iirup", "rlsddp", "rrpe"].includes(doc.document_type) ? rows : []) {
+        for (const line of ["ptr", "itr", "iirup", "rlsddp", "rrpe"].includes(doc.document_type) ? rows : []) {
           const itemId = String(line.itemId);
           const quantity = Math.max(Number(line.quantity || 1), 0);
-          const eventType = doc.document_type === "ptr" ? "transferred" : doc.document_type === "rrpe" ? "returned" : doc.document_type === "iirup" ? "disposed" : ({ Lost: "lost", Stolen: "lost", Damaged: "damaged", Destroyed: "disposed" } as Record<string, string>)[form.propertyStatus] || "damaged";
+          const eventType = ["ptr", "itr"].includes(doc.document_type) ? "transferred" : doc.document_type === "rrpe" ? "returned" : doc.document_type === "iirup" ? "disposed" : ({ Lost: "lost", Stolen: "lost", Damaged: "damaged", Destroyed: "disposed" } as Record<string, string>)[form.propertyStatus] || "damaged";
           const from = form.fromAccountableOfficer || form.accountableOfficer || form.returnedBy || null;
-          const to = doc.document_type === "ptr" ? form.toAccountableOfficer || null : doc.document_type === "rrpe" ? form.receivedBy || "Property Custodian" : null;
+          const to = ["ptr", "itr"].includes(doc.document_type) ? form.toAccountableOfficer || null : doc.document_type === "rrpe" ? form.receivedBy || "Property Custodian" : null;
           const notes = [form.circumstances, form.reasonForTransfer, form.remarks].filter(Boolean).join(" | ") || null;
-          await tx`INSERT INTO accountability_events (item_id,quantity,event_type,reference_no,reported_by,from_custodian,to_custodian,notes,created_by,created_by_name) VALUES (${itemId}::uuid,${quantity},${eventType},${doc.document_no},${actorName},${from},${to},${notes},${actorId},${actorName})`;
+          await tx`INSERT INTO accountability_events (item_id,property_unit_id,quantity,event_type,reference_no,reported_by,from_custodian,to_custodian,to_office,to_location,notes,created_by,created_by_name) VALUES (${itemId}::uuid,${line.propertyUnitId}::uuid,${quantity},${eventType},${doc.document_no},${actorName},${from},${to},${form.toOffice || null},${form.toLocation || null},${notes},${actorId},${actorName})`;
           if (doc.document_type === "ptr") {
             if (form.previousParNo || form.parNo) await tx`UPDATE par_forms SET status='cancelled' WHERE par_no=${form.previousParNo || form.parNo} AND status='issued'`;
-            else await tx`UPDATE par_forms SET status='cancelled' WHERE id IN (SELECT par_id FROM par_items WHERE item_id=${itemId}::uuid) AND status='issued'`;
+            else await tx`UPDATE par_forms SET status='cancelled' WHERE id IN (SELECT par_id FROM par_items WHERE property_unit_ids @> ARRAY[${line.propertyUnitId}::uuid]) AND status='issued'`;
             const newParNo = `${doc.document_no}-PAR`;
             const [newPar] = await tx`INSERT INTO par_forms (par_no,accountable_person,office,created_by,created_by_name) VALUES (${newParNo},${to || ""},${form.toOffice || null},${actorId},${actorName}) ON CONFLICT (par_no) DO UPDATE SET accountable_person=EXCLUDED.accountable_person, office=EXCLUDED.office RETURNING id`;
-            const [existing] = await tx`SELECT id FROM par_items WHERE par_id=${newPar.id} AND item_id=${itemId}::uuid LIMIT 1`;
-            if (!existing) await tx`INSERT INTO par_items (par_id,item_id,quantity,unit_cost,remarks) VALUES (${newPar.id},${itemId}::uuid,${quantity},${Number(line.unitCost || 0)},${line.remarks || null})`;
+            const [existing] = await tx`SELECT id FROM par_items WHERE par_id=${newPar.id} AND property_unit_ids @> ARRAY[${line.propertyUnitId}::uuid] LIMIT 1`;
+            if (!existing) await tx`INSERT INTO par_items (par_id,item_id,quantity,unit_cost,remarks,property_unit_ids) VALUES (${newPar.id},${itemId}::uuid,${quantity},${Number(line.unitCost || 0)},${line.remarks || null},ARRAY[${line.propertyUnitId}::uuid])`;
             await tx`UPDATE items SET accountability_status='issued' WHERE id=${itemId}::uuid`;
           } else if (doc.document_type === "rrpe") {
             if (form.parNo) await tx`UPDATE par_forms SET status='returned' WHERE par_no=${form.parNo} AND status='issued'`;
-            else await tx`UPDATE par_forms SET status='returned' WHERE id IN (SELECT par_id FROM par_items WHERE item_id=${itemId}::uuid) AND status='issued'`;
-            await tx`UPDATE items SET accountability_status='returned', issued_quantity=greatest(coalesce(issued_quantity,0)-${quantity},0), returned_quantity=coalesce(returned_quantity,0)+${quantity} WHERE id=${itemId}::uuid`;
+            else await tx`UPDATE par_forms SET status='returned' WHERE id IN (SELECT par_id FROM par_items WHERE property_unit_ids @> ARRAY[${line.propertyUnitId}::uuid]) AND status='issued'`;
+            await tx`UPDATE items SET accountability_status='returned' WHERE id=${itemId}::uuid`;
             await tx`INSERT INTO transactions (item_id,type,quantity,staff_name,remarks,source_form_type,source_form_id) VALUES (${itemId}::uuid,'IN',${quantity},${actorName},${`RRPE ${doc.document_no} | Return from ${form.returnedBy || ""}`},'RRPE',${id}::uuid)`;
           } else {
             if (form.previousParNo || form.parNo) await tx`UPDATE par_forms SET status='cancelled' WHERE par_no=${form.previousParNo || form.parNo} AND status='issued'`;
-            else await tx`UPDATE par_forms SET status='cancelled' WHERE id IN (SELECT par_id FROM par_items WHERE item_id=${itemId}::uuid) AND status='issued'`;
+            else await tx`UPDATE par_forms SET status='cancelled' WHERE id IN (SELECT par_id FROM par_items WHERE property_unit_ids @> ARRAY[${line.propertyUnitId}::uuid]) AND status='issued'`;
             const nextStatus = eventType === "lost" ? "lost" : eventType === "damaged" ? "damaged" : "disposed";
-            await tx`UPDATE items SET accountability_status=${nextStatus}, issued_quantity=greatest(coalesce(issued_quantity,0)-${quantity},0) WHERE id=${itemId}::uuid`;
+            await tx`UPDATE items SET accountability_status=${nextStatus} WHERE id=${itemId}::uuid`;
           }
         }
         const [approved] = await tx`UPDATE ppe_documents SET status='approved',updated_at=now() WHERE id=${id} RETURNING *`;
